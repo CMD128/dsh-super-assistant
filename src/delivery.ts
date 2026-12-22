@@ -1,0 +1,560 @@
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
+import { observe } from './observation.ts'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-subagent'
+
+declare module '@deepseek-ai/dsh-session/types' {
+  interface PluginRecordMap {
+    'plugin:gw-assistant/result': { taskId: string; receipt: number }
+  }
+}
+
+type Result = {
+  status: 'delivered' | 'running' | 'blocked' | 'failed' | 'cancelled' | 'review' | 'completed'
+  detail: string
+  progress?: string
+  answered?: true
+}
+type Reference = { sessionId: string; messageId: string }
+type Request = {
+  callerId: string
+  workspaceId: string
+  sessionId: string
+  title: string
+  message: string
+  onDispatch?: () => void
+  beforeSend?: (ref: Reference) => Promise<void>
+}
+type Workspace = { id: string; path: string; title: string; sessionIds: readonly string[] }
+type Summary = {
+  sessionId: string
+  updatedAt?: number
+  origin?: string
+  running: boolean
+  projections?: { values: { title?: string | null; agentPreset?: string | null } }
+}
+
+// Completion means the target reported verifiable evidence, not that its tests were independently rerun.
+function reportedResult(reply: string, request: string): Result {
+  if (/^(?:我会|我将|我打算|计划先|接下来我会)/.test(reply))
+    return { status: 'review', detail: '执行方描述了计划，请核对是否已交付。\n' + reply.slice(0, 360) }
+  const text = reply.replace(/[*`]/g, '')
+  const verdict = text.replace(/\b0\s*项?\s*(?:failed|errors?|failures?|失败|错误)/gi, '')
+  const negative =
+    /失败|未通过|没通过|未完成|未执行|未运行|待确认|暂无|未验证|缺失|待验证|未能|无法|\b(?:failed|failures?|errors?|not|pending|blocked)\b/i
+  const tests =
+    /\b[1-9]\d*\s*(?:tests?\s+passed|passed)\b|[1-9]\d*\s*(?:项|个)?\s*测试通过|\b([1-9]\d*)\s*\/\s*\1\s*通过/i
+  const partial = [...text.matchAll(/(\d+)\s*\/\s*(\d+)\s*[项个]?\s*(?:测试)?通过/g)].some(
+    ([, passed, total]) => passed !== total,
+  )
+  const artifact = /^\s*(?:证据|依据)\s*[:：].*(?:https?:\/\/\S+|[\w\-\u4e00-\u9fff]+\.[a-z]\w*\b)/im
+  if (!partial && !negative.test(verdict) && (tests.test(text) || artifact.test(text))) {
+    return { status: 'completed', detail: reply.slice(0, 400) }
+  }
+  if (reply && /[只仅]需?回复|用.{1,6}句话回复/.test(request))
+    return { status: 'review', detail: '已收到文字回复，请核对内容。\n' + reply.slice(0, 360) }
+  return { status: 'review', detail: '请核对结果依据。' + reply.slice(0, 360) }
+}
+
+export class Delivery {
+  private readonly ctx: any
+  constructor(ctx: any) {
+    this.ctx = ctx
+  }
+
+  contains(workspaceId: string, sessionId: string): boolean {
+    const registry = this.ctx.workspaceRegistry
+    return (
+      !!registry.get(workspaceId)?.sessionIds.includes(sessionId) &&
+      !registry.archivedSessionIds.includes(sessionId)
+    )
+  }
+
+  async presets(): Promise<{ id: string; name?: string }[]> {
+    const rows: { id: string; name?: string; broken?: unknown }[] = await this.ctx.agentPresets.list()
+    return rows.filter((p) => !p.broken && p.id !== 'gw-assistant').map(({ id, name }) => ({ id, name }))
+  }
+
+  async register(path: string, name: string): Promise<string> {
+    const registry = this.ctx.workspaceRegistry
+    const known: Workspace[] = registry.list()
+    if (known.some((w) => w.title === name || w.path === path)) throw Error('工作区已存在')
+    const workspace = await registry.create(path, name)
+    if (workspace.path !== path || workspace.title !== name || workspace.sessionIds.length)
+      throw Error('工作区状态已变化，未授予权限')
+    return workspace.id
+  }
+
+  async createSession(workspaceId: string, agentPreset: string | undefined, title: string): Promise<string> {
+    const session = await this.ctx.sessionController.create({ workspaceId, agentPreset })
+    if (!this.contains(workspaceId, session.sessionId) || (agentPreset && session.agentPreset !== agentPreset))
+      throw Error('新会话的工作区或预设与请求不符')
+    // DSH only derives titles from human prompts. A relay never triggers that path.
+    try {
+      await this.ctx.sessionController.rename({ sessionId: session.sessionId, title })
+    } catch (cause) {
+      throw Error(`会话 ${session.sessionId} 已创建，命名失败，消息未发送。请核对已有会话。`, { cause })
+    }
+    return session.sessionId
+  }
+
+  async list() {
+    const registry = this.ctx.workspaceRegistry
+    const { items }: { items: Summary[] } = await this.ctx.sessionController.list(
+      {},
+      new AbortController().signal,
+    )
+    const workspaces: Workspace[] = registry.list()
+    const archived = new Set(registry.archivedSessionIds)
+    const owners = new Map<string, string>()
+    for (const workspace of workspaces) {
+      for (const id of workspace.sessionIds) owners.set(id, workspace.id)
+    }
+    return {
+      workspaces: workspaces.map(({ id, title }) => ({ id, name: title })),
+      sessions: items.flatMap(({ sessionId: id, updatedAt, origin, running, projections }) => {
+        const workspaceId = owners.get(id)
+        if (!workspaceId || archived.has(id) || origin === 'subagent') return []
+        return [
+          {
+            id,
+            workspaceId,
+            ...(updatedAt ? { updatedAt } : {}),
+            title: projections?.values.title ?? '未命名会话',
+            busy: running,
+            assistant: projections?.values.agentPreset === 'gw-assistant',
+          },
+        ]
+      }),
+    }
+  }
+
+  private inserts = new WeakMap<object, Set<string>>()
+  private stopping = new WeakMap<object, number>()
+  private async openTurn(sessionId: string) {
+    const agent = this.ctx.agents.get(sessionId)
+    if (
+      agent?.status !== 'running' ||
+      this.ctx.agentPresets.presetForSession(agent.session) === 'gw-assistant'
+    )
+      return
+    const { session } = agent
+    const end = session.seq
+    let cursor = end
+    let events: any[] = []
+    while (cursor > 0) {
+      const from = Math.max(0, cursor - 128)
+      const page = await session.readEvents(from, cursor)
+      const i = page.findLastIndex((e: any) => e.type === 'turn/start' || e.type === 'turn/end')
+      if (i >= 0) {
+        if (page[i].type === 'turn/end') return
+        events = page.slice(i).concat(events)
+        const inputs = events.filter(
+          (e) => e.type === 'user/message' && ['user', 'agent-message'].includes(e.data.source?.kind),
+        )
+        if (!inputs.length) return
+        const ref = { sessionId, start: page[i].seq as number, inputId: inputs.at(-1).data.id as string }
+        return { ref, agent, session, end, events, inputs }
+      }
+      events = page.concat(events)
+      cursor = from
+    }
+  }
+  async live(sessionId: string, messageId?: string) {
+    const row = await this.openTurn(sessionId)
+    if (
+      !row ||
+      (messageId &&
+        (row.inputs[0].data.id !== messageId ||
+          row.inputs.slice(1).some((e) => !this.inserts.get(row.session)?.has(e.data.id))))
+    )
+      return
+    return {
+      ...observe(row.events),
+      ref: row.ref,
+      stopping: this.stopping.get(row.session) === row.ref.start,
+    }
+  }
+  async control(
+    ref: { sessionId: string; start: number; inputId: string },
+    action: 'stop' | 'report' | 'append',
+    allowed: () => boolean,
+    callerId?: string,
+    body?: string,
+    repeat?: number,
+  ) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const row = await this.openTurn(ref.sessionId)
+      if (!row || row.ref.start !== ref.start || row.ref.inputId !== ref.inputId)
+        throw Error('执行轮次已变化或已结束，请刷新')
+      if (!allowed()) throw Error('管理权限已变化')
+      if (
+        this.ctx.agents.get(ref.sessionId) !== row.agent ||
+        row.agent.status !== 'running' ||
+        row.session.seq !== row.end
+      )
+        continue
+      if (this.stopping.get(row.session) === ref.start) throw Error('已请求停止，请等待该轮结束')
+      if (repeat !== undefined) {
+        const sample = observe(row.events)
+        if (
+          !sample.threshold ||
+          sample.repeatStart !== repeat ||
+          row.inputs.length !== 1 ||
+          row.agent.inbox.nextStep.length ||
+          row.agent.inbox.nextTurn.length
+        )
+          throw Error('重复状态已变化，未自动停止')
+      }
+      if (action !== 'stop') {
+        if (!callerId) throw Error('请先绑定主会话')
+        if (row.agent.inbox.nextStep.length || row.agent.inbox.nextTurn.length)
+          throw Error('已有排队内容，请先核对')
+        const text = action === 'report' ? '请先用一句话汇报已有结果和阻塞点。不要重复已经完成的操作。' : body
+        if (!text) throw Error('请提供补充内容')
+        const input = createUserMessage({
+          content: [
+            { type: 'text', text: 'Session ' + callerId + ' sent a message: ' },
+            { type: 'text', text },
+          ],
+          source: { kind: 'agent-message', form: 'relay', senderSessionId: callerId as SessionId },
+        })
+        row.agent.steer(input)
+        const ids = this.inserts.get(row.session) ?? new Set<string>()
+        ids.add(input.id)
+        this.inserts.set(row.session, ids)
+        return {
+          state: 'queued',
+          messageId: input.id,
+          notice: '已加入下一步，等待执行者读取。不会打断当前工具。',
+        }
+      }
+      this.ctx.sessionController.cancel({ sessionId: ref.sessionId })
+      this.stopping.set(row.session, ref.start)
+      return { state: 'requested', notice: '已请求停止本轮，等待中断回执。原有排队消息保留。' }
+    }
+    throw Error('运行状态已变化，请重新查询')
+  }
+
+  async afterStop(ref: { sessionId: string; start: number; inputId: string }) {
+    const agent = this.ctx.agents.get(ref.sessionId)
+    if (!agent) throw Error('无法核对停止结果')
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        agent.whenIdle(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Error('仍在等待停止，未发送新要求')), 5000)
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+    const end = agent.session.seq
+    const events: any[] = await agent.session.readEvents(ref.start, end)
+    const last = events.findLast((e) => e.type === 'turn/start' || e.type === 'turn/end')
+    const input = events.findLast(
+      (e) => e.type === 'user/message' && ['user', 'agent-message'].includes(e.data.source?.kind),
+    )
+    const valid = () =>
+      this.ctx.agents.get(ref.sessionId) === agent &&
+      agent.status === 'idle' &&
+      agent.session.seq === end &&
+      !agent.inbox.nextStep.length &&
+      !agent.inbox.nextTurn.length
+    if (
+      !valid() ||
+      events.filter((e) => e.type === 'turn/start').length !== 1 ||
+      last?.type !== 'turn/end' ||
+      last.data.reason.kind !== 'aborted' ||
+      input?.data.id !== ref.inputId
+    )
+      throw Error('停止结果或目标已变化，未发送新要求')
+    return valid
+  }
+
+  // The log carries a pointer only. This is never an inbox message or a new model turn.
+  async postResult(callerId: string, taskId: string, receipt: number, allowed: () => boolean) {
+    const registry = this.ctx.workspaceRegistry
+    const present = () => registry.list().some((w: Workspace) => this.contains(w.id, callerId))
+    if (!present() || !allowed()) return
+    const found = await this.ctx.sessionController.resolveAgent(callerId)
+    if ('error' in found) throw found.error
+    const { session } = found.agent
+    if (!present() || this.ctx.agentPresets.presetForSession(session) !== 'gw-assistant' || !allowed()) return
+    appendPluginRecord(session, 'plugin:gw-assistant/result', { taskId, receipt })
+    if (!(await this.ctx.sessions.flush(session))) throw Error('交办结果未确认写入发起会话')
+  }
+
+  async send(request: Request): Promise<Reference> {
+    const { callerId, workspaceId, message } = request
+    if (!message.trim()) throw Error('消息不能为空')
+    const sessionId: string =
+      request.sessionId === ''
+        ? await this.createSession(workspaceId, undefined, request.title)
+        : request.sessionId
+    const checkTarget = () => {
+      if (sessionId === callerId || !this.contains(workspaceId, sessionId)) throw Error('目标会话不可用')
+    }
+    checkTarget()
+    const found = await this.ctx.sessionController.resolveAgent(sessionId)
+    if ('error' in found) throw found.error
+    const checkReady = () => {
+      checkTarget()
+      const { status, inbox } = found.agent
+      if (this.ctx.agentPresets.presetForSession(found.agent.session) === 'gw-assistant') {
+        throw Error('不能向助理会话交办任务')
+      }
+      if (status !== 'idle' || inbox.nextTurn.length || inbox.nextStep.length) {
+        throw Error('目标会话忙，请稍后重新确认交办')
+      }
+    }
+    checkReady()
+    const input = createUserMessage({
+      content: [
+        { type: 'text', text: `Session ${callerId} sent a message: ` },
+        { type: 'text', text: message },
+      ],
+      source: { kind: 'agent-message', form: 'relay', senderSessionId: callerId as SessionId },
+    })
+    const ref = { sessionId, messageId: input.id }
+    await request.beforeSend?.(ref)
+    checkReady()
+    request.onDispatch?.()
+    found.agent.followup(input)
+    return ref
+  }
+
+  // Only return visible text, never the event log, arguments, reasoning or system snapshots.
+  private async page(sessionId: string, cursor: number, beforeSeq?: number, term?: string) {
+    const page = await this.ctx.sessionController.events(
+      {
+        address: { kind: 'session', sessionId },
+        throughSeq: cursor,
+        beforeSeq,
+        maxMessages: 24,
+      },
+      new AbortController().signal,
+    )
+    const messages: {
+      role: 'user' | 'assistant' | 'relay'
+      text: string
+      seq: number
+      time: number
+      clipped: boolean
+    }[] = []
+    let lastTool, lastActivity, lastBoundary
+    let call: { turn: number; step: number; callId: string } | undefined
+    for (const {
+      event: { type, data, seq, time },
+    } of page.records) {
+      lastActivity = time
+      if (type === 'tool/call') {
+        call = data
+        lastTool = { name: data.name, seq, time, evidence: '仅调用' }
+      }
+      if (
+        type === 'tool/result' &&
+        lastTool &&
+        call &&
+        call.turn === data.turn &&
+        call.step === data.step &&
+        call.callId === data.message.toolCallId
+      ) {
+        lastTool = {
+          ...lastTool,
+          resultSeq: seq,
+          evidence: data.message.isError ? '工具返回错误' : '工具返回正常',
+        }
+      }
+      if (type === 'turn/start' || type === 'turn/end')
+        lastBoundary = { seq, time, outcome: type === 'turn/start' ? 'open' : data.reason.kind }
+      const role =
+        type === 'assistant/message' && !data.interrupted
+          ? 'assistant'
+          : type !== 'user/message'
+            ? null
+            : data.source?.kind === 'user'
+              ? 'user'
+              : data.source?.kind === 'agent-message'
+                ? 'relay'
+                : null
+      if (!role) continue
+      const content = role === 'assistant' ? data.message.content : data.content
+      const parts = content.filter((p: any) => p.type === 'text').map((p: any) => p.text)
+      if (role === 'relay' && parts[0] === 'Session ' + data.source.senderSessionId + ' sent a message: ')
+        parts.shift()
+      const text = parts.join('\n')
+      const start = term ? Math.max(0, text.toLowerCase().indexOf(term) - 150) : 0
+      if (text)
+        messages.push({ role, seq, time, text: text.slice(start, start + 1600), clipped: text.length > 1600 })
+    }
+    return {
+      messages,
+      lastTool,
+      lastActivity,
+      lastBoundary,
+      nextBefore: page.hasMore ? page.records[0].event.seq : null,
+    }
+  }
+
+  async history(sessionId: string, beforeSeq?: number, term?: string) {
+    const state = await this.ctx.sessionController.state({ sessionId }, new AbortController().signal)
+    return this.page(sessionId, state.cursor, beforeSeq, term)
+  }
+
+  async status(sessionId: string) {
+    const ctrl = this.ctx.sessionController
+    const signal = new AbortController().signal
+    const state = await ctrl.state({ sessionId }, signal)
+    const view = await ctrl.projections({ sessionId }, signal)
+    const values = view?.kind === 'sequenced' ? view.values : undefined
+    const head = await this.page(sessionId, state.cursor)
+    let page = head
+    const messages = [...page.messages]
+    // Long tool runs can push this turn's user instruction off the first page.
+    for (let i = 1; i < 5 && page.nextBefore !== null && !messages.some((m) => m.role === 'user'); i++) {
+      page = await this.page(sessionId, state.cursor, page.nextBefore)
+      messages.unshift(...page.messages)
+    }
+    return {
+      running: state.running,
+      pending: state.pendingInput,
+      queued: state.queue?.length ?? null,
+      cursor: state.cursor,
+      lastActivity: head.lastActivity,
+      lastTool: head.lastTool,
+      lastBoundary: head.lastBoundary ?? page.lastBoundary,
+      nextBefore: page.nextBefore,
+      projectionSeq: view?.asOfSeq,
+      goal: values?.goal?.goal ?? null,
+      todos: values?.todos ?? null,
+      instructions: messages.filter((m) => m.role === 'user').slice(-4),
+      lastRelay: messages.findLast((m) => m.role === 'relay'),
+      lastReply: messages.findLast((m) => m.role === 'assistant'),
+    }
+  }
+
+  async inspect(sessionId: string, messageId: string, readProgress = false): Promise<Result> {
+    const ctrl = this.ctx.sessionController
+    const signal = new AbortController().signal
+    const state = await ctrl.state({ sessionId }, signal)
+    const matches = (item: { id: string }) => item.id === messageId
+    if (state.queue?.some(matches)) {
+      return { status: 'delivered', detail: '已由目标会话接收，仍在排队' }
+    }
+    // Hold the sampled cursor across pages. Keep only one turn's outcome, not its full logs.
+    const request = { address: { kind: 'session', sessionId }, throughSeq: state.cursor }
+    let beforeSeq: number | undefined
+    const activity: any[] = []
+    const inserted = this.inserts.get(this.ctx.agents?.get(sessionId)?.session)
+    let reply = ''
+    let reason: string | undefined
+    let conflict: string | undefined
+    let mixed = false
+    const results = new Map<string, boolean>()
+    let failedReadStep: number | undefined
+    let wroteBeforeRead = false
+    const callKey = (turn: number, step: number, id: string) => [turn, step, id].join('/')
+    while (true) {
+      const page = await ctrl.events({ ...request, beforeSeq }, signal)
+      for (let i = page.records.length - 1; i >= 0; i--) {
+        const { type, data } = page.records[i].event
+        if (
+          readProgress &&
+          reason === 'aborted' &&
+          ['tool/call', 'tool/result', 'assistant/message', 'user/message'].includes(type)
+        )
+          activity.push(page.records[i].event)
+        if (type === 'turn/start') {
+          activity.length = 0
+          reply = ''
+          reason = undefined
+          conflict = undefined
+          mixed = false
+          results.clear()
+          failedReadStep = undefined
+          wroteBeforeRead = false
+        } else if (type === 'agent/inbox/spliced' && data.inserted.some(matches)) {
+          // The driver may have claimed the input before user/message is visible.
+          return state.running
+            ? { status: 'delivered', detail: '已接收，等待目标轮次记录' }
+            : { status: 'review', detail: '有收件记录，尚未核对到执行轮次' }
+        } else if (type === 'turn/end') {
+          reason = data.reason.kind
+        } else if (type === 'assistant/message' && !reply && !data.interrupted) {
+          reply = data.message.content
+            .filter((part: any) => part.type === 'text')
+            .map((part: any) => part.text)
+            .join('\n')
+            .trim()
+        } else if (type === 'tool/result') {
+          if (data.message.isError) conflict ??= '该轮有工具调用失败，请核对结果'
+          if (readProgress)
+            results.set(callKey(data.turn, data.step, data.message.toolCallId), data.message.isError)
+        } else if (type === 'tool/call' && readProgress) {
+          const key = callKey(data.turn, data.step, data.callId)
+          const failed = results.get(key)
+          results.delete(key)
+          if (data.name === 'read' && failed) failedReadStep ??= data.step
+          if (
+            data.name === 'write' &&
+            failed === false &&
+            failedReadStep !== undefined &&
+            data.step < failedReadStep
+          )
+            wroteBeforeRead = true
+        } else if (type === 'user/message' && data.id !== messageId) {
+          if (
+            data.source?.kind === 'user' ||
+            (data.source?.kind === 'agent-message' && !inserted?.has(data.id))
+          ) {
+            mixed = true
+            conflict = '同轮还有其他输入，请核对结果归属'
+          }
+        } else if (type === 'user/message' && data.id === messageId) {
+          if (reason === undefined) {
+            if (state.pendingInput.length) {
+              const action = state.pendingInput.includes('approval') ? '审批' : '输入'
+              return { status: 'blocked', detail: '目标会话正在等待用户' + action }
+            }
+            if (state.running)
+              return {
+                status: 'running',
+                detail: '目标会话正在处理',
+                ...(readProgress && !conflict && reply ? { progress: reply.slice(0, 400) } : {}),
+              }
+          }
+          if (reason === 'error') return { status: 'failed', detail: '目标会话执行失败，请查看该轮错误' }
+          if (reason === 'aborted') {
+            const last = readProgress && !mixed ? observe(activity.reverse()).activity : undefined
+            return { status: 'cancelled', detail: last ? '该轮已取消。停止前 · ' + last : '该轮已取消' }
+          }
+          if (reason === 'blocked') return { status: 'blocked', detail: '目标会话拒绝继续执行' }
+          if (conflict)
+            return {
+              status: 'review',
+              detail: conflict,
+              ...(wroteBeforeRead && !mixed
+                ? { progress: '写入工具返回正常，后续读取失败。请核对文件内容。' }
+                : {}),
+            }
+          if (reason === 'completed') {
+            const body =
+              data.content
+                ?.filter((part: any) => part.type === 'text')
+                .map((part: any) => part.text)
+                .join('') ?? ''
+            const result = reportedResult(reply, body)
+            if (reply && result.status === 'review') result.answered = true
+            return result
+          }
+          return { status: 'review', detail: '待核对结果' }
+        }
+      }
+      if (!page.hasMore) return { status: 'review', detail: '未找到对应的输入记录' }
+      beforeSeq = page.records[0].event.seq
+    }
+  }
+}

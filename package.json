@@ -1,0 +1,81 @@
+{
+  "name": "dsh-gw-assistant",
+  "version": "0.8.0-alpha.1",
+  "description": "DSH 私人助理，带 Markdown 记忆、工作区交办与任务跟踪",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./tools": "./lib/tools.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/*.js",
+    "cordis.patch.yml",
+    "USAGE.md",
+    "THIRD_PARTY_LICENSES.txt"
+  ],
+  "engines": {
+    "node": ">=24.22.3",
+    "dsh": "0.3.0-rc.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-workspace-controller",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.mjs",
+    "check": "tsc --noEmit",
+    "test:web": "node test/web.mjs",
+    "verify": "npm run check && npm test && npm run build"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh": "0.3.0-rc.4",
+    "@types/node": "24.19.5",
+    "@types/react": "19.3.4",
+    "esbuild": "0.25.12",
+    "playwright-core": "1.56.1",
+    "typescript": "5.9.3",
+    "zod": "4.6.6"
+  },
+  "license": "MIT",
+  "author": "CMD128",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "deepseek",
+    "dsh",
+    "cordis",
+    "personal-assistant",
+    "agent-orchestration",
+    "task-management",
+    "markdown"
+  ],
+  "homepage": "https://github.com/CMD128/dsh-super-assistant#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CMD128/dsh-super-assistant.git"
+  },
+  "bugs": {
+    "url": "https://github.com/CMD128/dsh-super-assistant/issues"
+  }
+}

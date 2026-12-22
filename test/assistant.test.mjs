@@ -1,0 +1,1575 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { Assistant } from '../src/assistant.ts'
+
+const directory = {
+  workspaces: [
+    { id: 'w1', name: '项目甲' },
+    { id: 'w2', name: '私人' },
+  ],
+  sessions: [
+    { id: 'main', workspaceId: 'w2', title: '我的助理', assistant: true, busy: false },
+    { id: 'a', workspaceId: 'w1', title: '测试', assistant: false, busy: false },
+    { id: 'b', workspaceId: 'w2', title: '私聊', assistant: false, busy: false },
+  ],
+}
+const settings = { main: 'main', sources: [], workspaces: [{ id: 'w1', deliver: true, read: true }] }
+function setup(saved) {
+  const rows = new Map()
+  if (saved) rows.set('config', { kind: 'config', settings: saved, revision: 1 })
+  const store = {
+    delete: async (k) => rows.delete(k),
+    get: (k) => rows.get(k),
+    put: async (k, v) => {
+      rows.set(k, v)
+    },
+    entries: () => rows.entries(),
+  }
+  const transport = {
+    postResult: async () => {},
+    presets: async () => [],
+    contains: (workspaceId, id) =>
+      directory.sessions.some((s) => s.workspaceId === workspaceId && s.id === id),
+    list: async () => directory,
+    inspect: async () => ({ status: 'review', detail: '未找到' }),
+  }
+  return { rows, transport, open: (memory, generate) => new Assistant(store, transport, memory, generate) }
+}
+
+test('A1 主会话和授权随宿主保留，冲突编辑不覆盖', async () => {
+  const { open } = setup()
+  const app = open()
+  assert.equal((await app.snapshot()).settings.main, '')
+  await app.save({ settings, revision: 0 })
+  const again = open()
+  assert.deepEqual((await again.snapshot()).settings, settings)
+  await assert.rejects(again.save({ settings, revision: 0 }), /刷新/)
+})
+
+test('A3/A4 查询只显示获准目标，单次消息经核对后投递，不能重复确认或混入记忆', async () => {
+  const { open, transport } = setup()
+  const app = open(),
+    sent = []
+  transport.send = async ({ message }) => {
+    sent.push(message)
+    return { sessionId: 'a', messageId: 'm' }
+  }
+  await app.save({ settings, revision: 0 })
+  assert.deepEqual(
+    (await app.directory()).sessions.map((s) => s.id),
+    ['a'],
+  )
+  await assert.rejects(
+    app.propose('main', { kind: 'message', workspaceId: 'w1', sessionId: 'b', body: '私聊' }),
+  )
+  const { id } = await app.propose('main', {
+    kind: 'message',
+    workspaceId: 'w1',
+    sessionId: 'a',
+    body: '还差什么？',
+  })
+  assert.equal(sent.length, 0)
+  const result = await app.submit(id)
+  assert.deepEqual(sent, ['还差什么？'])
+  assert.equal(result.tasks.length, 0)
+  await assert.rejects(app.submit(id))
+  const another = await app.propose('main', {
+    kind: 'message',
+    workspaceId: 'w1',
+    sessionId: 'a',
+    body: '再问',
+  })
+  await app.save({ settings: { ...settings, workspaces: [] }, revision: 1 })
+  await assert.rejects(app.submit(another.id))
+  assert.equal(sent.length, 1)
+})
+
+test('A5/A6 跨重启核对同一任务的证据，投递不算完成，撤权后隐藏原进度', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  await app.save({ settings, revision: 0 })
+  let deliveries = 0
+  transport.send = async ({ beforeSend }) => {
+    const ref = { sessionId: 'a', messageId: 'input' }
+    await beforeSend(ref)
+    deliveries++
+    return ref
+  }
+  let current = { status: 'delivered', detail: '已收件' }
+  transport.inspect = async (s, m) => {
+    assert.deepEqual([s, m], ['a', 'input'])
+    return current
+  }
+  const { id } = await app.propose('main', {
+    kind: 'task',
+    workspaceId: 'w1',
+    sessionId: 'a',
+    body: '补测试',
+  })
+  const submitted = await app.submit(id)
+  assert.equal(submitted.tasks[0].status, 'delivered')
+  const fresh = open()
+  current = { status: 'completed', detail: '4 项测试通过' }
+  assert.equal((await fresh.tasks())[0].detail, current.detail)
+  assert.equal(deliveries, 1)
+  await fresh.save({ settings: { ...settings, workspaces: [] }, revision: 1 })
+  assert.deepEqual(await fresh.tasks(), [])
+})
+
+import { Memory } from '../src/memory.ts'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+test('A2/A3 仅确认后写入和删除，撤销资料集后不再自动召回', async (t) => {
+  const path = mkdtempSync(join(tmpdir(), 'gw-test-'))
+  const memory = new Memory(':memory:')
+  t.after(() => {
+    memory.close()
+    rmSync(path, { force: true, recursive: true })
+  })
+  const { open, transport } = setup()
+  const app = open(memory)
+  await app.save({ revision: 0, settings: { ...settings, sources: [{ id: '笔记', path, writable: true }] } })
+  const draft = await app.propose('main', {
+    kind: 'write',
+    source: '笔记',
+    title: '界面',
+    body: '项目甲使用中文',
+  })
+  assert.equal(app.search('项目甲').length, 0)
+  await app.submit(draft.id)
+  const note = app.search('项目甲')[0]
+  assert.match(app.context('项目甲'), /中文/)
+  assert.equal(JSON.parse(app.context('项目甲')).notes[0].citation, '笔记《界面》')
+  assert.doesNotMatch(app.context('项目甲'), /gw-assistant\//)
+  const deletion = await app.propose('main', { kind: 'forget', noteId: note.id })
+  await app.submit(deletion.id)
+  assert.equal(app.context('项目甲').includes('中文'), false)
+  await app.save({ settings, revision: 1 })
+  assert.throws(() => app.read(note.id))
+})
+
+test('A3/A6 收回权限时挂起的状态查询也不得返回原内容', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  await app.save({ settings, revision: 0 })
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  transport.inspect = async () => ({ status: 'running', detail: '正在执行' })
+  const { id } = await app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查' })
+  await app.submit(id)
+  const pending = Promise.withResolvers()
+  transport.inspect = () => pending.promise
+  const query = app.tasks()
+  await app.save({ revision: 1, settings: { ...settings, workspaces: [] } })
+  pending.resolve({ status: 'completed', detail: '旧授权的内容' })
+  assert.deepEqual(await query, [])
+})
+
+test('A4 繁忙时保留草稿，并发确认不能重复投递', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  await app.save({ settings, revision: 0 })
+  const { id } = await app.propose('main', {
+    kind: 'task',
+    workspaceId: 'w1',
+    sessionId: 'a',
+    body: '补测试',
+  })
+  transport.send = async () => {
+    throw Error('目标会话忙')
+  }
+  await assert.rejects(app.submit(id), /忙/)
+  assert.equal((await app.snapshot()).drafts[0].id, id)
+  let count = 0
+  transport.send = async ({ beforeSend }) => {
+    await beforeSend({ sessionId: 'a', messageId: 'm' })
+    count++
+  }
+  transport.inspect = async () => ({ status: 'delivered', detail: '排队' })
+  const outcomes = await Promise.allSettled([app.submit(id), app.submit(id)])
+  assert.equal(outcomes.filter((o) => o.status === 'fulfilled').length, 1)
+  assert.equal(count, 1)
+  assert.equal((await app.snapshot()).drafts.length, 0)
+})
+
+test('A4 目标在最后一次检查时变忙，撤回待发记录并保留原稿', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  await app.save({ settings, revision: 0 })
+  const { id } = await app.propose('main', {
+    kind: 'task',
+    workspaceId: 'w1',
+    sessionId: 'a',
+    body: '补测试',
+  })
+  transport.send = async ({ beforeSend }) => {
+    await beforeSend({ sessionId: 'a', messageId: 'm' })
+    throw Error('目标会话忙')
+  }
+  await assert.rejects(app.submit(id), /忙/)
+  const snap = await app.snapshot()
+  assert.equal(snap.tasks.length, 0)
+  assert.equal(snap.drafts[0].id, id)
+})
+
+test('A5 投递后回执丢失只核对，不重发', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  await app.save({ settings, revision: 0 })
+  const { id } = await app.propose('main', {
+    kind: 'task',
+    workspaceId: 'w1',
+    sessionId: 'a',
+    body: '补测试',
+  })
+  let sent = 0
+  transport.send = async ({ beforeSend, onDispatch }) => {
+    await beforeSend({ sessionId: 'a', messageId: 'm' })
+    onDispatch()
+    sent++
+    throw Error('回执丢失')
+  }
+  await assert.rejects(app.submit(id), /丢失/)
+  await assert.rejects(app.submit(id), /失效/)
+  assert.equal((await open().tasks())[0].status, 'review')
+  assert.equal(sent, 1)
+})
+
+test('A3 删除工作区登记后既不再读取会话，也不再返回已缓存的结果', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  await app.save({ settings, revision: 0 })
+  let registered = true,
+    inspected = 0
+  transport.contains = (workspace, session) => registered && workspace === 'w1' && session === 'a'
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  transport.inspect = async () => {
+    inspected++
+    return { status: 'completed', detail: '私有结果' }
+  }
+  const { id } = await app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查' })
+  assert.equal((await app.submit(id)).tasks[0].detail, '私有结果')
+  registered = false
+  assert.deepEqual(await app.tasks(), [])
+  assert.equal(inspected, 1)
+})
+
+test('A4 同名工作区新建会话时，确认内容标明工作区 ID', async () => {
+  const { open, transport } = setup()
+  transport.list = async () => ({
+    ...directory,
+    workspaces: directory.workspaces.map((w) => ({ ...w, name: '同名项目' })),
+  })
+  const app = open()
+  await app.save({
+    settings: { ...settings, workspaces: [...settings.workspaces, { id: 'w2', deliver: true, read: true }] },
+    revision: 0,
+  })
+  for (const workspaceId of ['w1', 'w2']) {
+    const { target } = await app.propose('main', { kind: 'task', workspaceId, sessionId: '', body: '检查' })
+    assert.ok(target.includes(workspaceId))
+  }
+})
+
+test('A4 同一交办改为新会话后旧稿失效，已派任务不能再发给同目录的另一会话', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  await app.save({ settings, revision: 0 })
+  const order = { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '编写并测试计算器' }
+  const old = await app.propose('main', order)
+  const next = await app.propose('main', {
+    ...order,
+    sessionId: '',
+    replaceId: old.id,
+    body: '改到新会话编写计算器',
+  })
+  assert.deepEqual(
+    (await app.snapshot()).drafts.map((d) => d.id),
+    [next.id],
+  )
+  await assert.rejects(app.submit(old.id), /失效/)
+  let sent = 0
+  transport.contains = () => true
+  transport.send = async ({ beforeSend }) => {
+    await beforeSend({ sessionId: 'b', messageId: 'm' })
+    sent++
+  }
+  transport.inspect = async () => ({ status: 'running', detail: '执行中' })
+  await app.submit(next.id)
+  const again = await app.propose('main', order)
+  await assert.rejects(app.submit(again.id), /工作区/)
+  assert.equal(sent, 1)
+})
+
+test('A4 其他普通会话运行时禁止并发交办，新会话不落地。从待核对中手动结束跟踪后才可再交办', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  await app.save({ settings, revision: 0 })
+  let sent = 0
+  transport.send = async ({ beforeSend }) => {
+    await beforeSend({ sessionId: 'a', messageId: 'm' })
+    sent++
+  }
+  const task = { kind: 'task', workspaceId: 'w1', sessionId: '', body: '计算器' }
+  const first = await app.propose('main', task)
+  transport.list = async () => ({
+    ...directory,
+    sessions: directory.sessions.map((s) => ({ ...s, busy: true })),
+  })
+  await assert.rejects(app.submit(first.id), /忙/)
+  assert.equal(sent, 0)
+  transport.list = async () => directory
+  await app.submit(first.id)
+  const second = await app.propose('main', { ...task, body: '另一项工作' })
+  await assert.rejects(app.submit(second.id), /待核对/)
+  await app.closeReview(first.id, app.reports('main')[0].receipt)
+  await app.submit(second.id)
+  assert.equal(sent, 2)
+})
+
+test('A3 旧授权不能读原话，按工作区显式开放后可追溯，搜索与总览不跨界，中途撤权丢弃结果', async () => {
+  const old = {
+    ...settings,
+    workspaces: [
+      { id: 'w1', deliver: true },
+      { id: 'w2', deliver: false },
+    ],
+  }
+  const { open, transport } = setup(old)
+  const app = open()
+  const seen = []
+  const user = { role: 'user', text: '对整机只读检查', time: 111, seq: 3 }
+  transport.history = async (id) => {
+    seen.push(id)
+    return { messages: [user], nextBefore: null }
+  }
+  transport.status = async (id) => {
+    seen.push(id)
+    return { instructions: [user], running: true }
+  }
+  await assert.rejects(app.session('a', 'status'), /阅读/)
+  assert.equal(seen.length, 0)
+  const grants = {
+    ...settings,
+    workspaces: [
+      { id: 'w1', read: true, deliver: false },
+      { id: 'w2', deliver: false },
+    ],
+  }
+  await app.save({ settings: grants, revision: 1 })
+  assert.equal((await app.session('a', 'history')).messages[0].text, user.text)
+  await assert.rejects(app.session('b', 'history'), /阅读/)
+  const found = await app.findSessions('只读')
+  assert.equal(found.hits[0].id, 'a')
+  assert.equal(found.hits[0].messages[0].seq, 3)
+  const overview = await app.overview()
+  assert.equal(overview.sessions.find((s) => s.id === 'a').status.instructions[0].text, user.text)
+  assert.equal(overview.sessions.find((s) => s.id === 'b').status, undefined)
+  assert.ok(seen.every((id) => id === 'a'))
+  const called = Promise.withResolvers(),
+    pending = Promise.withResolvers()
+  transport.status = () => {
+    called.resolve()
+    return pending.promise
+  }
+  const op = app.session('a', 'status')
+  await called.promise
+  await app.save({ settings: { ...settings, workspaces: [] }, revision: 2 })
+  pending.resolve({ instructions: [user] })
+  await assert.rejects(op, /权限/)
+})
+
+test('A2 助理模式只直接记住本轮本人普通偏好，删除、敏感和无关内容仍需核对', async (t) => {
+  const path = mkdtempSync(join(tmpdir(), 'gw-test-'))
+  const memory = new Memory(':memory:')
+  t.after(() => {
+    memory.close()
+    rmSync(path, { recursive: true })
+  })
+  const { open } = setup()
+  const app = open(memory)
+  await app.save({
+    revision: 0,
+    settings: { ...settings, mode: 'assistant', sources: [{ id: '笔记', path, writable: true }] },
+  })
+  const write = { kind: 'write', source: '笔记', title: '偏好', body: '我喜欢简洁的中文回答' }
+  const first = await app.propose('main', write, { text: '记住，我喜欢简洁的中文回答' })
+  assert.equal(first.executed, true)
+  const [note] = app.search('中文')
+  const corrected = { ...write, body: '我更喜欢详细的中文回答', noteId: note.id }
+  assert.equal(
+    (await app.propose('main', corrected, { text: '更正偏好，我更喜欢详细的中文回答' })).executed,
+    true,
+  )
+  assert.equal(app.search('简洁').length, 0)
+  const secret = { ...write, body: '密码是虚构的' }
+  for (const [args, text] of [
+    [secret, '记住密码是虚构的'],
+    [write, '请先起草，不要保存'],
+    [write, '记住天气不错'],
+    [{ kind: 'forget', noteId: note.id }, '删除旧偏好'],
+  ]) {
+    assert.ok(!(await app.propose('main', args, { text })).executed)
+  }
+  assert.equal(app.search('密码').length, 0)
+  assert.equal(app.search('详细').length, 1)
+})
+
+test('无限制模式仍须确认敏感记忆的写入、更正及笔记删除', async (t) => {
+  const path = mkdtempSync(join(tmpdir(), 'gw-memory-'))
+  const memory = new Memory(':memory:')
+  t.after(() => {
+    memory.close()
+    rmSync(path, { recursive: true })
+  })
+  const { open } = setup({ ...settings, mode: 'unrestricted', sources: [{ id: '笔记', path, writable: true }] })
+  const app = open(memory)
+  const write = { kind: 'write', source: '笔记', title: '偏好', body: '使用中文' }
+  assert.equal((await app.propose('main', write, { text: '记一下，用中文' })).state, 'saved')
+  const [note] = app.search('中文')
+  for (const request of [
+    { ...write, body: '密码是虚构的' },
+    { ...write, noteId: note.id, body: '密钥是虚构的' },
+    { kind: 'forget', noteId: note.id },
+  ]) {
+    const result = await app.propose('main', request, { text: request.body ?? '删除这项偏好' })
+    assert.equal(result.state, 'pending_confirmation')
+    assert.equal(result.executed, false)
+  }
+  assert.equal(app.read(note.id).text, '使用中文')
+  assert.deepEqual(app.search('虚构'), [])
+})
+
+test('A4 用户原话可直接交办及发送，模糊目标、改写、重复调用不能自动投递', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  await app.save({ revision: 0, settings: { ...settings, mode: 'assistant' } })
+  const sends = []
+  transport.send = async ({ message, onDispatch, beforeSend }) => {
+    await beforeSend({ sessionId: 'a', messageId: 'm' })
+    onDispatch()
+    sends.push(message)
+  }
+  transport.inspect = async () => ({ status: 'completed', detail: '11 项测试通过' })
+  const order = { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '编写并测试计算器' }
+  const turn = { text: '让项目甲的普通会话编写并测试计算器，持续跟踪' }
+  assert.equal((await app.propose('main', order, turn)).executed, true)
+  await assert.rejects(app.propose('main', order, turn), /已执行/)
+  const send = { ...order, kind: 'message', body: '现在进度怎么样' }
+  assert.equal((await app.propose('main', send, { text: '帮我问一下项目甲，现在进度怎么样' })).executed, true)
+  await app.propose('main', { ...send, body: '额外的私人内容' }, { text: '问一下项目甲，现在进度怎么样' })
+  transport.list = async () => ({
+    ...directory,
+    sessions: [...directory.sessions, { ...directory.sessions[1], id: 'c' }],
+  })
+  const ambiguity = await app.propose('main', order, { text: turn.text })
+  assert.match(ambiguity.notice, /澄清/)
+  assert.equal(sends.length, 2)
+  assert.equal((await app.snapshot()).drafts.length, 1)
+})
+
+test('A4 明确指定只读工作区时不能自动发给另一个允许交办的项目', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  await app.save({
+    revision: 0,
+    settings: {
+      ...settings,
+      mode: 'assistant',
+      workspaces: [...settings.workspaces, { id: 'w2', deliver: false, read: true }],
+    },
+  })
+  let sent = 0
+  transport.send = async () => {
+    sent++
+  }
+  await app.propose(
+    'main',
+    { kind: 'message', workspaceId: 'w1', sessionId: 'a', body: '进展如何' },
+    { text: '问一下私人工作区，进展如何' },
+  )
+  assert.equal(sent, 0)
+})
+
+test('A3 改为不开放后不再提供以前交办的结果正文', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  await app.save({ settings, revision: 0 })
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'input' })
+  transport.inspect = async () => ({ status: 'completed', detail: '内部结果' })
+  const draft = await app.propose('main', {
+    kind: 'task',
+    workspaceId: 'w1',
+    sessionId: 'a',
+    body: '内部需求',
+  })
+  await app.submit(draft.id)
+  const after = await app.save({
+    revision: 1,
+    settings: { ...settings, workspaces: [] },
+  })
+  assert.deepEqual(after.tasks, [])
+  assert.deepEqual(await app.tasks(), [])
+})
+
+test('A4 同时请求两个不同会话时，投递中的工作区不能再新建第二个执行者', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  await app.save({ settings, revision: 0 })
+  const order = { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '补测试' }
+  const a = await app.propose('main', order)
+  const b = await app.propose('main', { ...order, sessionId: '', body: '写测试' })
+  let calls = 0
+  const started = Promise.withResolvers(),
+    release = Promise.withResolvers()
+  transport.send = async ({ beforeSend }) => {
+    calls++
+    started.resolve()
+    await release.promise
+    await beforeSend({ sessionId: 'a', messageId: 'input' })
+  }
+  const one = app.submit(a.id)
+  await started.promise
+  await assert.rejects(app.submit(b.id), /正在投递/)
+  release.resolve()
+  await one
+  assert.equal(calls, 1)
+  assert.equal((await app.snapshot()).drafts.length, 0)
+})
+
+test('A4 在已有工作区创建项目会话可直接投递，问句和未匹配的工作区不自动投递', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  await app.save({ settings: { ...settings, mode: 'assistant' }, revision: 0 })
+  const sent = []
+  transport.send = async (request) => {
+    sent.push(request)
+    request.onDispatch()
+  }
+  const action = { kind: 'message', workspaceId: 'w1', sessionId: '', body: '分析需求' }
+  for (const text of [
+    '创建项目会话到项目甲，分析需求？',
+    '新建会话到项目乙，分析需求',
+    '请在项目甲打开会话，分析需求',
+  ]) {
+    assert(!(await app.propose('main', action, { text })).executed)
+  }
+  for (const text of ['创建项目会话到项目甲，分析需求', '请在项目甲开个会话，分析需求']) {
+    assert((await app.propose('main', action, { text })).executed)
+  }
+  assert.equal(sent.length, 2)
+})
+
+test('B5 单次发信保留回复动作，有被截断的后续要求则留草稿', async () => {
+  const { open, transport } = setup()
+  const app = open(),
+    sent = []
+  await app.save({ revision: 0, settings: { ...settings, mode: 'assistant' } })
+  transport.send = async (req) => {
+    req.onDispatch()
+    sent.push(req.message)
+    return { sessionId: 'a', messageId: 'm' }
+  }
+  const action = { kind: 'message', workspaceId: 'w1', sessionId: 'a', body: '已收到首屏要求' }
+  const send = (text) => app.propose('main', action, { text })
+  const result = await send('发给项目甲的会话 a，只回复已收到首屏要求。这是一次消息。')
+  assert.deepEqual(sent, ['只回复已收到首屏要求'])
+  assert.equal(result.state, 'sent')
+  assert.equal(result.messageId, 'm')
+  assert.equal(result.id, undefined)
+  assert.equal(
+    (await send('发给项目甲的会话 a，只回复已收到首屏要求，但要带日期。')).state,
+    'pending_confirmation',
+  )
+  assert.equal(
+    (await send('发给项目甲的会话 a，只回复已收到首屏要求及验收条件。')).state,
+    'pending_confirmation',
+  )
+  assert.equal(sent.length, 1)
+})
+
+test('C6 新会话直接交办只返回真实任务和收件编号', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  await app.save({ revision: 0, settings: { ...settings, mode: 'assistant' } })
+  transport.send = async (req) => {
+    const ref = { sessionId: 'a', messageId: 'm' }
+    await req.beforeSend(ref)
+    req.onDispatch()
+    return ref
+  }
+  const body = '在项目根目录创建 CHECK.md，正文只写 BLUE17，完成后回复文件名并持续跟踪。'
+  const receipt = await app.propose(
+    'main',
+    { kind: 'task', workspaceId: 'w1', sessionId: '', body },
+    { text: '请在项目甲开个会话，' + body },
+  )
+  assert.equal(receipt.state, 'tracking')
+  assert.equal(receipt.taskId, (await app.tasks())[0].id)
+  assert.equal(receipt.sessionId, 'a')
+  assert.equal(receipt.messageId, 'm')
+  assert(!('id' in receipt || 'draftId' in receipt))
+})
+
+test('工作台自动收起已完成，手动隐藏和恢复跨重启保留，未结与撤权任务不可隐藏', async () => {
+  const { open, transport } = setup(),
+    app = open()
+  await app.save({ settings, revision: 0 })
+  transport.send = async (req) => {
+    const ref = { sessionId: 'a', messageId: 'id' }
+    await req.beforeSend(ref)
+    req.onDispatch()
+    return ref
+  }
+  const { id } = await app.propose('main', {
+    kind: 'task',
+    workspaceId: 'w1',
+    sessionId: 'a',
+    body: '计算器',
+  })
+  await app.submit(id)
+  await assert.rejects(app.setHidden({ taskId: id, hidden: true }), /已结束/)
+  transport.inspect = async () => ({ status: 'completed', detail: '11 项测试通过' })
+  const task = (await app.snapshot()).tasks[0]
+  assert.equal(task.hideAt, task.updatedAt + 3600000)
+  const hide = await app.setHidden({ taskId: id, hidden: true })
+  assert.equal(hide.tasks[0].hideAt, 0)
+  assert.equal(hide.revision, 1)
+  assert.equal((await open().snapshot()).tasks[0].hideAt, 0)
+  assert.equal((await open().tasks())[0].status, 'completed')
+  await app.setHidden({ taskId: id, hidden: false })
+  const visible = (await open().snapshot()).tasks[0]
+  assert.equal(visible.hideAt, undefined)
+  assert.equal(visible.updatedAt, task.updatedAt)
+  await app.save({ revision: 1, settings: { ...settings, workspaces: [] } })
+  await assert.rejects(app.setHidden({ taskId: id, hidden: true }), /已结束/)
+})
+
+test('助理简介与原话分开，任务完成时用最新回执，简介不会转发', async () => {
+  const { open, transport } = setup(),
+    app = open()
+  await app.save({ settings, revision: 0 })
+  transport.send = async (req) => {
+    assert(!req.message.includes('新增算术模块'))
+    const ref = { sessionId: 'a', messageId: 'm' }
+    await req.beforeSend(ref)
+    req.onDispatch()
+    return ref
+  }
+  const { id } = await app.propose('main', {
+    kind: 'task',
+    workspaceId: 'w1',
+    sessionId: 'a',
+    body: '实现加法和减法',
+    brief: '新增算术模块',
+  })
+  transport.inspect = async () => ({ status: 'running', detail: '目标会话正在处理' })
+  assert.equal((await app.submit(id)).tasks[0].summary, '新增算术模块')
+  transport.inspect = async () => ({
+    status: 'completed',
+    detail: '**完成**，11 项测试通过。\n[计算器](foo.py)',
+  })
+  assert.equal((await open().snapshot()).tasks[0].summary, '完成，11 项测试通过。')
+})
+
+test('删除已授权工作区后可以保存其他设置，保留现有工作区权限', async () => {
+  const { open, transport } = setup()
+  const app = open()
+  const keep = { id: 'w2', read: true, deliver: false }
+  await app.save({ settings: { ...settings, workspaces: [...settings.workspaces, keep] }, revision: 0 })
+  transport.list = async () => ({
+    workspaces: directory.workspaces.filter((w) => w.id !== 'w1'),
+    sessions: directory.sessions.filter((s) => s.workspaceId !== 'w1'),
+  })
+  const view = await app.snapshot()
+  await app.save({ revision: view.revision, settings: { ...view.settings, autoHide: 'day' } })
+  assert.deepEqual((await open().snapshot()).settings, { ...settings, workspaces: [keep], autoHide: 'day' })
+})
+
+test('拒绝为不存在的新工作区授权，保存失败不修改原设置', async () => {
+  const app = setup().open()
+  await app.save({ settings, revision: 0 })
+  await assert.rejects(
+    app.save({
+      revision: 1,
+      settings: { ...settings, workspaces: [{ id: 'unknown', deliver: true }] },
+    }),
+    /工作区不存在/,
+  )
+  assert.deepEqual((await app.snapshot()).settings, settings)
+})
+
+test('设置接口只允许新授权为阅读或管理，取消授权后不能写回旧组合', async () => {
+  const app = setup().open()
+  const apply = (revision, workspaces) => app.save({ revision, settings: { ...settings, workspaces } })
+  for (const deliver of [true, false]) {
+    await assert.rejects(apply(0, [{ id: 'w1', deliver, read: false }]), /工作区权限/)
+  }
+  await apply(0, [{ id: 'w1', deliver: false, read: true }])
+  await assert.rejects(
+    app.propose('main', {
+      kind: 'message',
+      workspaceId: 'w1',
+      sessionId: 'a',
+      body: '进度如何',
+    }),
+    /没有交办权限/,
+  )
+  await apply(1, [{ id: 'w1', deliver: true, read: true }])
+  assert.equal((await app.directory()).workspaces[0].deliver, true)
+  await apply(2, [])
+  assert.deepEqual((await app.directory()).sessions, [])
+  await assert.rejects(apply(3, [{ id: 'w1', deliver: true }]), /工作区权限/)
+})
+
+test('保留旧授权时不能把仅状态改为交办，或把已迁移的授权改回旧组合', async () => {
+  const status = { id: 'w1', deliver: false }
+  const legacy = { ...settings, workspaces: [status] }
+  const app = setup(legacy).open()
+  const change = (revision, grant) => app.save({ revision, settings: { ...settings, workspaces: [grant] } })
+  await assert.rejects(change(1, { ...status, deliver: true }), /工作区权限/)
+  assert.deepEqual((await app.snapshot()).settings, legacy)
+  await change(1, { ...status, read: true })
+  await assert.rejects(change(2, status), /工作区权限/)
+})
+
+test('旧版新项目未开放阅读时暂停创建，已有工作区权限不变', async () => {
+  const projects = { root: '/unused', preset: 'standard', read: false }
+  const app = setup({ ...settings, projects }).open()
+  await assert.rejects(app.propose('main', { kind: 'project', projectName: '新项目' }), /启用新建项目/)
+  assert.equal((await app.directory(true)).projectPresets, undefined)
+  assert.deepEqual((await app.snapshot()).settings.workspaces, settings.workspaces)
+})
+
+test('关注项目和会话跨重启保留，复用进度，不提升旧授权，撤权清理', async () => {
+  const { open, transport } = setup(settings)
+  let reads = 0
+  transport.status = async () => {
+    reads++
+    return { pending: [], instructions: [{ text: '整理笔记' }], running: true }
+  }
+  const app = open()
+  const target = { workspaceId: 'w1', pinned: true }
+  await assert.rejects(app.pin({ ...target, workspaceId: 'w2' }), /不可见/)
+  await assert.rejects(app.pin({ ...target, sessionId: 'b' }), /会话/)
+  await app.pin(target)
+  await app.pin(target)
+  await app.pin({ ...target, sessionId: 'a' })
+  const again = open()
+  const feed = await again.monitor()
+  assert.deepEqual(
+    feed.focus.map((p) => p.goal),
+    ['整理笔记'],
+  )
+  assert.equal(feed.focus[0].combined, true)
+  assert.equal(reads, 1)
+  const legacy = setup({ ...settings, workspaces: [{ id: 'w1', deliver: false }] })
+  legacy.transport.status = transport.status
+  const old = legacy.open()
+  await old.pin(target)
+  assert.equal((await old.monitor()).focus[0].goal, undefined)
+  assert.equal(reads, 1)
+  await again.pin({ ...target, pinned: false })
+  assert.equal((await again.monitor()).focus.length, 1)
+  await again.save({ revision: 1, settings: { ...settings, workspaces: [] } })
+  assert.deepEqual((await again.snapshot()).pins, [])
+  assert.deepEqual((await again.monitor()).focus, [])
+})
+
+test('读取关注进展期间撤销授权，禁止返回旧内容', async () => {
+  const { open, transport } = setup(settings)
+  const app = open()
+  await app.pin({ workspaceId: 'w1', pinned: true })
+  transport.status = async () => {
+    await app.save({ revision: 1, settings: { ...settings, workspaces: [] } })
+    return { pending: [], instructions: [{ text: '旧内容' }] }
+  }
+  await assert.rejects(app.monitor(), /权限已变化/)
+})
+
+test('大量普通会话只取工作区最活跃项和明确关注项，旧回复不冒充本轮进展', async () => {
+  const { open, transport } = setup(settings)
+  const app = open()
+  const sessions = Array.from({ length: 741 }, (_, index) => ({
+    ...directory.sessions[1],
+    id: 's' + index,
+    busy: index === 3,
+    updatedAt: index,
+  }))
+  transport.list = async () => ({ ...directory, sessions })
+  transport.contains = (space, id) => sessions.some((s) => s.id === id && s.workspaceId === space)
+  const reads = []
+  transport.status = async (id) => {
+    reads.push(id)
+    return {
+      pending: [],
+      running: id === 's3',
+      instructions: [{ text: '旧指令', seq: 1 }],
+      lastRelay: { text: '新任务', seq: 3 },
+      lastReply: { text: '旧回复', seq: 2 },
+    }
+  }
+  await app.pin({ workspaceId: 'w1', pinned: true })
+  await app.pin({ workspaceId: 'w1', sessionId: 's6', pinned: true })
+  const { focus } = await app.monitor()
+  assert.deepEqual(reads, ['s3', 's6'])
+  assert.equal(focus[0].total, 741)
+  assert.equal(focus[0].goal, '新任务')
+  assert.equal(focus[0].update, undefined)
+  sessions.splice(6, 1)
+  assert.equal((await app.monitor()).focus.length, 1)
+})
+
+test('无限制模式允许助理选择授权会话、组织正文，仍拒绝未授权目标和重复发送', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open()
+  const sent = []
+  transport.send = async ({ message, onDispatch }) => {
+    onDispatch()
+    sent.push(message)
+    return { sessionId: 'a', messageId: 'msg' }
+  }
+  const request = { kind: 'message', workspaceId: 'w1', sessionId: 'a', body: '请核对设备运行状态并说明依据' }
+  const turn = { text: '查一下设备正常不，找合适的人问' }
+  assert.equal((await app.propose('main', request, turn)).executed, true)
+  await assert.rejects(app.propose('main', request, turn), /已执行/)
+  await assert.rejects(
+    app.propose('main', { ...request, workspaceId: 'w2', sessionId: 'b' }, { text: '问一下' }),
+    /交办权限/,
+  )
+  for (const text of [
+    '',
+    '先不要发送',
+    '不要交办',
+    '别记下来',
+    '仅咨询方案',
+    '只起草一份草稿',
+    '你会怎么干？发给哪个会话？',
+  ]) {
+    assert.equal((await app.propose('main', request, { text })).executed, false)
+  }
+  assert.deepEqual(sent, [request.body])
+})
+
+test('无限制模式的只读交办可询问部署现状并禁止部署、重启，原文完整送达一次', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open()
+  const sent = []
+  transport.send = async ({ message, beforeSend, onDispatch }) => {
+    const ref = { sessionId: 'a', messageId: 'msg' }
+    await beforeSend(ref)
+    onDispatch()
+    sent.push(message)
+    return ref
+  }
+  const body = '请以只读方式核查项目进展并汇报：目前做到哪一步、剩余待办、哪些已经部署或未部署。只读：不要修改任何文件、不要提交、不要部署、不要重启服务。'
+  const request = { kind: 'task', workspaceId: 'w1', sessionId: 'a', body }
+  const turn = { text: '另一个项目需要多大内存？让项目甲主会话只读确定项目进展' }
+  const result = await app.propose('main', request, turn)
+  assert.equal(result.state, 'tracking')
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].split('\n')[0], body)
+  await assert.rejects(app.propose('main', request, turn), /已执行/)
+  assert.equal(sent.length, 1)
+})
+
+test('无限制模式直接发送保留了用户只读限制的消息，取消发送和遗漏限制都不能投递', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open()
+  const sent = []
+  transport.send = async ({ message, onDispatch }) => {
+    onDispatch()
+    sent.push(message)
+    return { sessionId: 'a', messageId: 'read-only' }
+  }
+  const body = '只读核查部署状态，不要部署，不要重启服务。'
+  const text = '让项目甲' + body
+  const request = { kind: 'message', workspaceId: 'w1', sessionId: 'a', body }
+  assert.equal((await app.propose('main', request, { text: text + '先别发。' })).executed, false)
+  assert.equal((await app.propose('main', { ...request, body: '部署' }, { text })).executed, false)
+  assert.equal((await app.propose('main', request, { text })).state, 'sent')
+  assert.deepEqual(sent, [body])
+})
+
+test('无限制模式直接交办明确要求的部署，其他模式仍留草稿', async () => {
+  const request = { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '部署测试版并重启服务' }
+  for (const mode of ['confirm', 'assistant', 'unrestricted']) {
+    const { open, transport } = setup({ ...settings, mode })
+    const app = open()
+    const sent = []
+    transport.send = async ({ message, beforeSend, onDispatch }) => {
+      const ref = { sessionId: 'a', messageId: 'test-deploy' }
+      await beforeSend(ref)
+      onDispatch()
+      sent.push(message.split('\n')[0])
+      return ref
+    }
+    const turn = { text: '让项目甲的测试会话部署测试版并重启服务' }
+    const result = await app.propose('main', request, turn)
+    assert.equal(result.state, mode === 'unrestricted' ? 'tracking' : 'pending_confirmation')
+    assert.deepEqual(sent, mode === 'unrestricted' ? [request.body] : [])
+  }
+})
+
+test('只读说明不能抵消实际操作、敏感资料或用户明确要求的草稿', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open()
+  transport.send = async () => assert.fail('不得投递')
+  const request = { kind: 'task', workspaceId: 'w1', sessionId: 'a' }
+  for (const body of [
+    '只读核查，不要部署，重启服务。',
+    '只读核查，不要重启服务。然后部署。',
+    '只读核查，不要部署旧版，部署新版。',
+    '只读核查，不是不要部署。',
+    '只读核查，哪些已部署，附上令牌。',
+    '只读核查，不要部署。提供密码。',
+  ]) {
+    const result = await app.propose('main', { ...request, body }, { text: '让项目甲只读核查进展' })
+    assert.equal(result.state, 'needs_clarification')
+    assert.match(result.notice, /只读/)
+  }
+  assert.equal((await app.snapshot()).drafts.length, 0)
+  for (const text of ['先确认再让项目甲部署', '先不要发送', '只起草草稿']) {
+    const result = await app.propose('main', { ...request, body: '只读核查，不要部署。' }, { text })
+    assert.equal(result.state, 'pending_confirmation')
+  }
+})
+
+test('改派的正文违反只读限制时，保留尚未发送的原稿', async () => {
+  const { open } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open()
+  const request = { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '只读核查进度' }
+  const draft = await app.propose('main', request, { text: '先起草，只读核查进度' })
+  const rejected = await app.propose('main', { ...request, replaceId: draft.id, body: '重启服务' }, {
+    text: '改派这份只读核查任务',
+  })
+  assert.equal(rejected.state, 'needs_clarification')
+  assert.deepEqual((await app.snapshot()).drafts.map((row) => row.id), [draft.id])
+})
+
+test('无限制模式只追认同一会话上一轮的唯一原稿，不能改派或重发', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open()
+  const sent = []
+  transport.send = async ({ message, onDispatch }) => {
+    onDispatch()
+    sent.push(message)
+    return { sessionId: 'a', messageId: 'msg' }
+  }
+  const previous = { text: '看看磁盘情况，你会怎么干？发给哪个会话？' }
+  const draft = await app.propose(
+    'main',
+    { kind: 'message', workspaceId: 'w1', sessionId: 'a', body: '看看磁盘情况' },
+    previous,
+  )
+  assert.equal(draft.executed, false)
+  const turn = { text: '直接帮我问' }
+  assert.equal(await app.followUp('main', { text: '还没想好' }, previous), undefined)
+  assert.equal(await app.followUp('other', { text: turn.text }, previous), undefined)
+  assert.equal(await app.followUp('main', { text: turn.text }, undefined), undefined)
+  assert.equal(sent.length, 0)
+  assert.equal((await app.followUp('main', turn, previous)).executed, true)
+  assert.equal(await app.followUp('main', { text: turn.text }, previous), undefined)
+  assert.deepEqual(sent, ['看看磁盘情况'])
+})
+
+test('无限制模式按本人明确追认发送含重启字样的原稿，不重复审批', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open()
+  const sent = []
+  transport.send = async ({ message, onDispatch }) => {
+    onDispatch()
+    sent.push(message)
+    return { sessionId: 'a', messageId: 'm' }
+  }
+  const previous = { text: '先起草：重启设备' }
+  const draft = await app.propose('main', {
+    kind: 'message', workspaceId: 'w1', sessionId: 'a', body: '重启设备',
+  }, previous)
+  assert.equal(draft.executed, false)
+  assert.deepEqual(sent, [])
+  assert.equal((await app.followUp('main', { text: '直接发' }, previous))?.executed, true)
+  assert.deepEqual(sent, ['重启设备'])
+})
+
+test('无限制模式不追认改写或有多个候选的草稿，撤权后也不再投递', async () => {
+  const config = { ...settings, mode: 'unrestricted' }
+  const { open, transport } = setup(config)
+  const app = open()
+  let sends = 0
+  transport.send = async () => {
+    sends++
+    throw Error('不应投递')
+  }
+  const proposal = { kind: 'message', workspaceId: 'w1', sessionId: 'a' }
+  for (const body of ['重启设备', '请核查一遍']) {
+    const turn = { text: '核查设备，你会怎么干？' }
+    const draft = await app.propose('main', { ...proposal, body }, turn)
+    assert.equal(draft.executed, false)
+    assert.equal(turn.pendingDelivery, undefined)
+    await app.dismiss(draft.id)
+  }
+  const previous = { text: '核查设备，你会怎么干？' }
+  const draft = await app.propose('main', { ...proposal, body: '核查设备' }, previous)
+  assert.equal(previous.pendingDelivery, draft.id)
+  const other = await app.propose('main', { ...proposal, body: '核查网络' }, { text: '草稿，核查网络' })
+  const confirm = () => app.followUp('main', { text: '直接帮我问' }, previous)
+  assert.equal(await confirm(), undefined)
+  await app.dismiss(other.id)
+  await app.save({ settings: { ...config, workspaces: [] }, revision: 1 })
+  assert.equal((await app.snapshot()).drafts.length, 0)
+  assert.equal(await confirm(), undefined)
+  assert.equal(sends, 0)
+})
+
+test('补充要求按执行模式处理，只有无限制模式直接追加部署指令，撤权后不能追加', async () => {
+  const ref = { sessionId: 'a', start: 10, inputId: 'msg' }
+  const previous = { targets: [ref] }
+  const text = '补充要求：部署到模拟环境'
+  for (const mode of ['confirm', 'assistant', 'unrestricted']) {
+    const { open, transport } = setup({ ...settings, mode })
+    const app = open()
+    const received = []
+    transport.control = async (target, action, allowed, caller, body) => {
+      assert(allowed())
+      received.push({ target, action, caller, body })
+      return { state: 'queued' }
+    }
+    const result = await app.command('main', { text }, previous)
+    if (mode !== 'unrestricted') {
+      assert.equal(result.state, 'confirm')
+      assert.deepEqual(received, [])
+      continue
+    }
+    assert.equal(result.state, 'queued')
+    assert.deepEqual(received, [{ target: ref, action: 'append', caller: 'main', body: '部署到模拟环境' }])
+    await app.save({ settings: { ...settings, mode, workspaces: [] }, revision: 1 })
+    await assert.rejects(app.command('main', { text }, previous), /管理权限/)
+  }
+})
+
+test('手动停止仅限当前允许管理的普通会话，拒绝旧交办授权和已撤权', async () => {
+  const { open, transport } = setup(settings)
+  const app = open()
+  const ref = { sessionId: 'a', start: 1, inputId: 'm' }
+  transport.control = async (target, action, check) => {
+    assert(check())
+    return { state: 'requested' }
+  }
+  assert.equal((await app.control({ ref, action: 'stop' })).state, 'requested')
+  await assert.rejects(app.control({ ref: { ...ref, sessionId: 'b' }, action: 'stop' }), /管理/)
+  await app.save({
+    settings: { ...settings, workspaces: [{ id: 'w1', read: true, deliver: false }] },
+    revision: 1,
+  })
+  await assert.rejects(app.control({ ref, action: 'stop' }), /管理/)
+})
+
+test('回执归属原发起人，重启、隐藏和读旧回执不会丢失新中断通知', async () => {
+  const { open, transport } = setup(settings)
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  let status = 'blocked'
+  transport.inspect = async () => ({ status, detail: '等待输入' })
+  const app = open()
+  const { id } = await app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查' })
+  await app.submit(id)
+  const first = app.reports('main')[0]
+  assert.equal(first.status, 'blocked')
+  assert.deepEqual(app.reports('other'), [])
+  status = 'cancelled'
+  await app.tasks()
+  await app.ack({ taskId: id, receipt: first.receipt })
+  const again = open()
+  const [last] = again.reports('main')
+  assert.equal(last.status, 'cancelled')
+  assert.equal(last.unread, true)
+  assert.equal((await again.monitor()).tasks.length, 0)
+  await again.ack({ taskId: id, receipt: last.receipt })
+  assert.equal(again.reports('main')[0].unread, false)
+  await again.save({ settings: { ...settings, workspaces: [] }, revision: 1 })
+  assert.deepEqual(again.reports('main'), [])
+})
+
+test('上一轮唯一目标可用暂停一下吧，询问能力、多个目标和逐项确认不触发中断', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'assistant' })
+  const app = open()
+  let count = 0
+  transport.control = async () => {
+    count++
+    return { state: 'requested' }
+  }
+  const ref = { sessionId: 'a', inputId: 'input', start: 11 }
+  const prev = { text: '怎么这么久', targets: [ref] }
+  const ask = (text, last = prev) => app.command('main', { text }, last)
+  assert.equal(await ask('能暂停一下吗？'), undefined)
+  assert.equal((await ask('暂停一下吧')).state, 'requested')
+  assert.equal((await ask('暂停一下吧', { targets: [ref, { ...ref, sessionId: 'b' }] })).state, 'choose')
+  await app.save({ settings: { ...settings, mode: 'confirm' }, revision: 1 })
+  assert.equal((await ask('停一下')).state, 'confirm')
+  assert.equal(count, 1)
+})
+
+test('自动中断只属于手动勾选的本次交办，重启后不继承，同一次仅请求一次', async () => {
+  const { open, transport } = setup(settings)
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  transport.inspect = async () => ({ status: 'running', detail: '执行中' })
+  const ref = { sessionId: 'a', inputId: 'm', start: 20 }
+  transport.live = async () => ({ ref, threshold: true, alert: true, repeatStart: 100, activity: '重复' })
+  let count = 0
+  transport.control = async (ref, action, check) => {
+    assert(check())
+    count++
+  }
+  const app = open()
+  const { id } = await app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查' })
+  await app.submit(id)
+  await app.supervise()
+  await app.control({ ref, action: 'arm' })
+  await open().supervise()
+  assert.equal(count, 0)
+  await app.supervise()
+  await app.supervise()
+  assert.equal(count, 1)
+})
+
+test('新交办的 AI 总结需显式启用，每份生成一次，原始回执保留', async () => {
+  const { open, transport } = setup({ ...settings, autoSummary: true })
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  transport.inspect = async () => ({ status: 'completed', detail: '真实文字结论' })
+  const calls = []
+  const app = open(undefined, async (facts) => {
+    calls.push(facts)
+    return '摘要内容'
+  })
+  const { id } = await app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查' })
+  await app.submit(id)
+  await app.supervise()
+  await app.supervise()
+  assert.equal(calls.length, 1)
+  assert.equal(app.reports('main')[0].ai, '摘要内容')
+  assert.equal((await app.tasks())[0].detail, '真实文字结论')
+})
+
+test('AI 总结失败后不重复计费，原回执仍然可读', async () => {
+  const { open, transport } = setup({ ...settings, autoSummary: true })
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  transport.inspect = async () => ({ status: 'completed', detail: '5 项测试通过' })
+  let count = 0
+  const app = open(undefined, async () => {
+    count++
+    throw Error('模型不可用')
+  })
+  const { id } = await app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查' })
+  await app.submit(id)
+  await assert.rejects(app.supervise(), /模型不可用/)
+  await app.supervise()
+  assert.equal(count, 1)
+  assert.equal(app.reports('main')[0].summary, '5 项测试通过')
+})
+
+import { apply as registerTools } from '../src/tools.ts'
+
+async function controlFixture() {
+  const { open, transport } = setup({
+    ...settings,
+    mode: 'unrestricted',
+    workspaces: [...settings.workspaces, { id: 'w2', deliver: true, read: true }],
+  })
+  const actions = []
+  const active = new Set(['a', 'b'])
+  transport.history = async () => ({ messages: [], nextBefore: null })
+  transport.send = async ({ beforeSend, sessionId }) =>
+    beforeSend({ sessionId, messageId: sessionId === 'a' ? 'm' : 'other' })
+  transport.inspect = async () => ({ status: 'running', detail: '执行中' })
+  transport.status = async (id) => ({ running: active.has(id), instructions: [] })
+  transport.live = async (id) =>
+    active.has(id) ? { ref: { sessionId: id, start: 10, inputId: id === 'a' ? 'm' : 'other' } } : undefined
+  transport.control = async (ref, action, check) => {
+    assert(check())
+    actions.push([action, ref.sessionId])
+    return { state: 'requested' }
+  }
+  const app = open({ search: () => [] })
+  const { id } = await app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查' })
+  await app.submit(id)
+  let preStep
+  const agent = { session: { id: 'main' } }
+  const tools = new Map()
+  registerTools({
+    gwAssistant: { assistant: app },
+    tools: { register: (tool) => tools.set(tool.name, tool) },
+    on(event, fn) {
+      if (event === 'agent/pre-step') preStep = fn
+    },
+    agentPresets: { presetForSession: () => 'gw-assistant' },
+  })
+  const say = async (text) => {
+    const messages = [{ source: { kind: 'user' }, content: [{ type: 'text', text }] }]
+    const decision = await preStep({ messages, agent, signal: new AbortController().signal }, async () => ({
+      kind: 'enter',
+      messages,
+    }))
+    return decision.messages.at(-1).content[0].text
+  }
+  const query = (name, args = {}) => tools.get('assistant_' + name).execute(args, { agent })
+  return { say, query, actions, active }
+}
+
+test('查项目 B 后短句只控制 B，不能误用唯一在途交办 A', async () => {
+  const { say, query, actions } = await controlFixture()
+  await say('查另一个项目')
+  await query('project_overview', { workspaceId: 'w2' })
+  await say('暂停一下吧')
+  assert.deepEqual(actions, [['stop', 'b']])
+})
+
+test('按不同顺序查会话和交办，两个候选不能被覆盖，停止、汇报和插话均不执行', async () => {
+  for (const order of [
+    ['b', 'a'],
+    ['a', 'b'],
+  ]) {
+    const { say, query, actions } = await controlFixture()
+    for (const command of ['暂停一下吧', '让它先汇报', '补充要求：先等一下', '停下后让它总结一下']) {
+      await say('看下两个会话')
+      for (const key of order)
+        await (key === 'a' ? query('tasks') : query('session_status', { sessionId: 'b' }))
+      assert.match(await say(command), /无法确定唯一/)
+      assert.deepEqual(actions, [])
+    }
+  }
+})
+
+test('跨查询去重，同一会话可汇报，空结果不回落到另一交办', async () => {
+  const { say, query, actions, active } = await controlFixture()
+  await say('看下 B')
+  await Promise.all([
+    query('session_status', { sessionId: 'b' }),
+    query('project_overview', { workspaceId: 'w2' }),
+  ])
+  await say('让它先汇报')
+  assert.deepEqual(actions, [['report', 'b']])
+  active.delete('b')
+  await say('再看看 B')
+  await query('project_overview', { workspaceId: 'w2' })
+  assert.match(await say('暂停一下吧'), /无法确定唯一/)
+  assert.equal(actions.length, 1)
+})
+
+test('歧义时连续追问不能偷偷切回 A，明确点名 B 仍可操作', async () => {
+  const { say, query, actions } = await controlFixture()
+  await say('查运行进度')
+  await query('project_overview')
+  assert.match(await say('暂停一下吧'), /无法确定唯一/)
+  assert.match(await say('让它先汇报'), /无法确定唯一/)
+  await say('暂停「私聊」')
+  assert.deepEqual(actions, [['stop', 'b']])
+})
+
+test('任务已有阻塞回执，临时读取失败不触发总结，恢复后只总结实际完成结果', async () => {
+  const { open, transport } = setup({ ...settings, autoSummary: true })
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  transport.inspect = async () => ({ status: 'blocked', detail: '等待审批' })
+  const calls = []
+  const app = open(undefined, async (facts) => {
+    const [{ progress }] = JSON.parse(facts)
+    calls.push(progress)
+    return progress
+  })
+  const { id } = await app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查' })
+  await app.submit(id)
+  const blocked = app.reports('main')[0]
+  transport.inspect = async () => {
+    throw Error('暂时中断')
+  }
+  await app.supervise()
+  assert.deepEqual(calls, [])
+  assert.deepEqual(app.reports('main')[0], blocked)
+  const [failedRead] = await app.tasks()
+  assert.equal(failedRead.status, 'blocked')
+  assert.match(failedRead.syncError, /无法读取/)
+  transport.inspect = async () => ({ status: 'completed', detail: '10 项测试通过' })
+  await Promise.all([app.supervise(), app.supervise()])
+  assert.deepEqual(calls, ['10 项测试通过'])
+  assert.equal(app.reports('main')[0].ai, '10 项测试通过')
+})
+
+test('只看目录、历史或搜索时不误停既有交办，按目录交办的新任务仍可控制', async () => {
+  const { say, query, actions } = await controlFixture()
+  for (const [tool, args] of [
+    ['directory', {}],
+    ['session_read', { sessionId: 'b' }],
+    ['session_search', { query: '目标', sessionId: 'b' }],
+  ]) {
+    await say('查一下私聊记录')
+    await query(tool, args)
+    assert.match(await say('暂停一下吧'), /无法确定唯一/)
+  }
+  assert.deepEqual(actions, [])
+  await say('请交办检查新任务')
+  await query('directory')
+  const sent = JSON.parse(
+    await query('draft', { kind: 'task', workspaceId: 'w2', sessionId: 'b', body: '检查新任务' }),
+  )
+  assert(sent.taskId)
+  await say('暂停一下吧')
+  assert.deepEqual(actions, [['stop', 'b']])
+})
+
+test('无限制模式下明确交办的原文可包含执行限制，必须保留原文及外层限制', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open()
+  const sent = []
+  transport.send = async ({ message, beforeSend, onDispatch }) => {
+    const ref = { sessionId: 'a', messageId: 'm' }
+    await beforeSend(ref)
+    onDispatch()
+    sent.push(message)
+    return ref
+  }
+  const body = '比较甲方案 3 个副本和乙方案 5 个副本，相差几个？用一句话说明结果和计算依据，不执行命令。'
+  const request = { kind: 'task', workspaceId: 'w1', sessionId: 'a', body }
+  const text = '请交办给项目甲的「测试」会话并跟踪结果，只投递一次。任务原文是「' + body + '」'
+  for (const [command, content] of [
+    [text + '，先别发。', body],
+    [text.replace('只投递一次', '先起草'), body],
+    [text, body.replace('，不执行命令', '')],
+    [text.replace(body, '不要公开密钥'), '公开密钥'],
+    ['先不要交办。任务原文是「' + body + '」', body],
+    [text.replace(body, '只读数据，不跑脚本。'), '只读数据。'],
+  ]) {
+    assert.equal(
+      (await app.propose('main', { ...request, body: content }, { text: command })).executed,
+      false,
+    )
+  }
+  assert.deepEqual(sent, [])
+  assert.equal((await app.propose('main', request, { text })).executed, true)
+  assert.deepEqual(sent, [body])
+})
+
+test('回执在总结生成期间变更，旧摘要不可写回已关闭任务', async () => {
+  const { open, transport } = setup({ ...settings, autoSummary: true })
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  transport.inspect = async () => ({ status: 'review', detail: '待核对的文字结论' })
+  const started = Promise.withResolvers()
+  const result = Promise.withResolvers()
+  const app = open(undefined, () => {
+    started.resolve()
+    return result.promise
+  })
+  const { id } = await app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查' })
+  await app.submit(id)
+  const job = app.supervise()
+  await started.promise
+  await app.closeReview(id, app.reports('main')[0].receipt)
+  result.resolve('过时的摘要')
+  await job
+  const [report] = app.reports('main')
+  assert.equal(report.status, 'closed')
+  assert.equal(report.ai, undefined)
+})
+
+test('带文字结果的待核对回执已读即归档，可恢复且不占下一次交办', async () => {
+  const { open, transport } = setup(settings)
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  transport.inspect = async () => ({ status: 'review', answered: true, detail: '已给面板加上温度。' })
+  const app = open()
+  const propose = (body) => app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body })
+  const { id } = await propose('加温度')
+  await app.submit(id)
+  const [report] = app.reports('main')
+  await app.ack({ taskId: id, receipt: report.receipt })
+  const again = open()
+  assert.equal((await again.monitor()).tasks.length, 0)
+  const [row] = (await again.snapshot()).tasks
+  assert.equal(row.status, 'closed')
+  assert.equal(row.hideAt, 0)
+  assert.equal(row.detail, '已给面板加上温度。')
+  await again.setHidden({ taskId: id, hidden: false })
+  await again.ack({ taskId: id, receipt: report.receipt })
+  assert.equal((await again.monitor()).tasks.length, 1)
+  await app.submit((await propose('第二项')).id)
+})
+test('标记已读保留审批、失败和无法归属的回执', async () => {
+  const { open, transport } = setup(settings)
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  let outcome = { status: 'blocked', detail: '等待审批' }
+  transport.inspect = async () => outcome
+  const app = open()
+  const { id } = await app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查' })
+  await app.submit(id)
+  for (const status of ['blocked', 'review', 'failed']) {
+    outcome = { status, detail: status }
+    const [task] = await app.tasks()
+    await app.ack({ taskId: id, receipt: task.receipt })
+    assert.equal((await app.monitor()).tasks[0].status, status)
+  }
+})
+
+test('旧版已读文字答复补入原助理一次，保留已读状态，未重新提醒', async () => {
+  const { open, transport, rows } = setup(settings)
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  const detail = '请核对结果依据。已给面板加上温度。'
+  transport.inspect = async () => ({ status: 'review', detail })
+  const app = open()
+  const { id } = await app.propose('main', {
+    kind: 'task',
+    workspaceId: 'w1',
+    sessionId: 'a',
+    body: '加温度',
+  })
+  await app.submit(id)
+  const { receipt } = rows.get(id)
+  await app.ack({ taskId: id, receipt })
+  assert.equal(rows.get(id).status, 'review')
+  const calls = []
+  transport.postResult = async (caller, key, seq, allowed) => {
+    assert(allowed())
+    calls.push([caller, key, seq])
+  }
+  transport.inspect = async () => ({ status: 'review', detail, answered: true })
+  const next = open()
+  await Promise.all([next.supervise(), next.supervise()])
+  await open().supervise()
+  const feed = await next.monitor()
+  assert.deepEqual(calls, [['main', id, receipt]])
+  assert.deepEqual(feed.tasks, [])
+  assert.deepEqual(feed.reports, [])
+  assert.equal(feed.messages[id].text, '已给面板加上温度。')
+  assert.equal(feed.messages[id].hidden, true)
+  assert.equal(feed.messages[id].unread, false)
+  assert.deepEqual((await next.monitor(false, 'other')).messages, {})
+})
+test('旧回执不归档新结果，未读完成按设置保留，已读后归档，失败写入不重复追加', async () => {
+  const { open, transport } = setup({ ...settings, autoHide: 'never' })
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  let status = 'blocked'
+  transport.inspect = async () => ({ status, detail: status })
+  let calls = 0
+  transport.postResult = async () => {
+    calls++
+    throw Error('写入结果未确认')
+  }
+  const app = open()
+  const { id } = await app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查' })
+  await app.submit(id)
+  const [first] = app.reports('main')
+  status = 'completed'
+  await assert.rejects(app.supervise(), /未确认/)
+  await app.ack({ taskId: id, receipt: first.receipt })
+  const feed = await app.monitor()
+  assert.equal(feed.tasks.length, 1)
+  assert.equal(feed.reports.length, 1)
+  await app.ack({ taskId: id, receipt: feed.reports[0].receipt })
+  await open().supervise()
+  assert.equal(calls, 1)
+  assert.deepEqual((await app.monitor()).tasks, [])
+})
+
+async function returnedTask(options = {}) {
+  const { open, transport, rows } = setup({ ...settings, ...options })
+  const app = open()
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  const answer = { status: 'review', answered: true, detail: '比对结束，两份文件需要确认。' }
+  transport.inspect = async () => answer
+  const { id } = await app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查' })
+  await app.submit(id)
+  return { app, transport, rows, answer, ref: { taskId: id, receipt: rows.get(id).receipt } }
+}
+
+test('联动：获取预设时撤权，旧请求不得把任务正文带回已撤权的快照', async () => {
+  const { app, transport } = await returnedTask()
+  const started = Promise.withResolvers(),
+    release = Promise.withResolvers()
+  transport.presets = async () => {
+    started.resolve()
+    return release.promise
+  }
+  const pending = app.snapshot()
+  await started.promise
+  transport.presets = async () => []
+  await app.save({ settings: { ...settings, workspaces: [] }, revision: 1 })
+  release.resolve([])
+  const snapshot = await pending
+  assert.deepEqual(snapshot.settings.workspaces, [])
+  assert.equal(snapshot.tasks.length, 0)
+})
+
+test('联动：监视栏读取时另一端已读，同一响应内的待办、未读和聊天结果一致', async () => {
+  const { app, transport, answer, ref } = await returnedTask()
+  const started = Promise.withResolvers(),
+    release = Promise.withResolvers()
+  transport.inspect = async () => {
+    started.resolve()
+    return release.promise
+  }
+  const pending = app.monitor()
+  await started.promise
+  await app.ack(ref)
+  release.resolve(answer)
+  const feed = await pending
+  assert.equal(feed.messages[ref.taskId].status, 'closed')
+  assert.equal(feed.reports.length, 0)
+  assert.equal(feed.tasks.length, 0)
+})
+
+test('联动：待核对卡片只能结束用户看过的回执版本', async () => {
+  const { app, transport, answer, ref } = await returnedTask()
+  transport.inspect = async () => ({ ...answer, detail: '核对出第三份文件' })
+  await assert.rejects(app.closeReview(ref.taskId, ref.receipt), /已变化/)
+  const [next] = app.reports('main')
+  assert.equal(next.receipt, ref.receipt + 1)
+  assert.equal(next.unread, true)
+  assert.equal(next.status, 'review')
+})
+
+test('联动：抢先读完文字回执后原聊天仍收到结果，AI 总结不再占用监管', async () => {
+  const { app, transport, ref } = await returnedTask({ autoSummary: true })
+  let posts = 0
+  transport.postResult = async () => {
+    posts++
+  }
+  await app.ack(ref)
+  await app.supervise()
+  assert.equal(posts, 1)
+  assert.equal(app.watching(), false)
+})
+
+test('联动：手动恢复自动隐藏的已完成任务后再点已读，保留手动选择', async () => {
+  const { app, transport, ref } = await returnedTask({ autoHide: 'now' })
+  transport.inspect = async () => ({ status: 'completed', detail: '12 项测试通过' })
+  const [done] = await app.tasks()
+  assert.equal((await app.monitor()).tasks.length, 0)
+  await app.setHidden({ taskId: ref.taskId, hidden: false })
+  await app.ack({ ...ref, receipt: done.receipt })
+  const feed = await app.monitor()
+  assert.equal(feed.tasks.length, 1)
+  assert.equal(feed.messages[ref.taskId].hidden, false)
+  assert.equal(feed.reports.length, 0)
+})
+
+test('联动：助理查任务和监视栏对自动隐藏、未读及手动恢复的判断一致', async () => {
+  const { app, transport, ref } = await returnedTask({ autoHide: 'now' })
+  transport.inspect = async () => ({ status: 'completed', detail: '12 项测试通过' })
+  const [old] = await app.taskHistory()
+  const monitor = await app.monitor()
+  assert.equal(monitor.tasks.length, 0)
+  assert.equal(old.hidden, true)
+  assert.equal(old.unread, true)
+  assert.equal(old.detail, '12 项测试通过')
+  await app.setHidden({ taskId: ref.taskId, hidden: false })
+  await app.ack({ ...ref, receipt: old.receipt })
+  const [restored] = await app.taskHistory()
+  assert.equal(restored.hidden, false)
+  assert.equal(restored.unread, false)
+  assert.equal((await app.monitor()).tasks.length, 1)
+})
+
+test('联动：另一端已撤权时，旧窗口未读条不能继续归档任务', async () => {
+  const { app, ref } = await returnedTask()
+  await app.save({ revision: 1, settings: { ...settings, workspaces: [] } })
+  await assert.rejects(app.ack(ref), /不可见/)
+  await app.save({ revision: 2, settings })
+  assert.equal(app.reports('main')[0].unread, true)
+  assert.equal((await app.monitor()).tasks.length, 1)
+})
