@@ -11,7 +11,10 @@ declare module '@deepseek-ai/dsh-session/types' {
 }
 
 // DSH can inject a change notice before the scheduled delivery in the same turn.
-function isTurnInput(data: { source?: { kind: string }; content?: ReturnType<typeof createUserMessage>['content'] }) {
+function isTurnInput(data: {
+  source?: { kind: string }
+  content?: ReturnType<typeof createUserMessage>['content']
+}) {
   const kind = data.source?.kind
   if (kind !== 'schedule') return kind === 'user' || kind === 'agent-message'
   const parts = data.content
@@ -19,10 +22,11 @@ function isTurnInput(data: { source?: { kind: string }; content?: ReturnType<typ
 }
 
 type Result = {
-  status: 'delivered' | 'running' | 'blocked' | 'failed' | 'cancelled' | 'review' | 'completed'
+  status: 'delivered' | 'running' | 'blocked' | 'failed' | 'cancelled' | 'review' | 'partial' | 'completed'
   detail: string
   progress?: string
   answered?: true
+  ended?: true
 }
 type Reference = { sessionId: string; messageId: string }
 type Request = {
@@ -49,6 +53,7 @@ function reportedResult(reply: string, request: string): Result {
     reply.length <= 6000
       ? reply
       : reply.slice(0, 4500) + '\n…中间部分已省略，完整结果请查看原会话…\n' + reply.slice(-1500)
+  if (/^(?:[>*#▸\s]*)(?:结论[：:]\s*)?部分完成/.test(reply)) return { status: 'partial', detail: answer }
   if (/^(?:我会|我将|我打算|计划先|接下来我会)/.test(reply))
     return { status: 'review', detail: '执行方描述了计划，请核对是否已交付。\n' + answer }
   const text = reply.replace(/[*`]/g, '')
@@ -530,6 +535,9 @@ export class Delivery {
     let conflict: string | undefined
     let mixed = false
     const results = new Map<string, boolean>()
+    // Events are scanned newest first. Only an identical later search can clear a search error.
+    const searches = new Map<string, number>()
+    let failures = 0
     let failedReadStep: number | undefined
     let wroteBeforeRead = false
     const callKey = (turn: number, step: number, id: string) => [turn, step, id].join('/')
@@ -550,6 +558,8 @@ export class Delivery {
           conflict = undefined
           mixed = false
           results.clear()
+          searches.clear()
+          failures = 0
           failedReadStep = undefined
           wroteBeforeRead = false
         } else if (type === 'agent/inbox/spliced' && data.inserted.some(matches)) {
@@ -566,13 +576,17 @@ export class Delivery {
             .join('\n')
             .trim()
         } else if (type === 'tool/result') {
-          if (data.message.isError) conflict ??= '该轮有工具调用失败，请核对结果'
-          if (readProgress)
-            results.set(callKey(data.turn, data.step, data.message.toolCallId), data.message.isError)
-        } else if (type === 'tool/call' && readProgress) {
+          if (data.message.isError) failures++
+          results.set(callKey(data.turn, data.step, data.message.toolCallId), data.message.isError)
+        } else if (type === 'tool/call') {
           const key = callKey(data.turn, data.step, data.callId)
           const failed = results.get(key)
           results.delete(key)
+          if (data.name === 'web_search' && typeof data.arguments === 'string' && data.arguments) {
+            if (failed === false && !searches.has(data.arguments)) searches.set(data.arguments, data.step)
+            if (failed && (searches.get(data.arguments) ?? -1) > data.step) failures--
+          }
+          if (!readProgress) continue
           if (data.name === 'read' && failed) failedReadStep ??= data.step
           if (
             data.name === 'write' &&
@@ -587,6 +601,7 @@ export class Delivery {
             conflict = '同轮还有其他输入，请核对结果归属'
           }
         } else if (type === 'user/message' && data.id === messageId) {
+          if (failures > 0) conflict ??= '该轮有工具调用失败，请核对结果'
           if (reason === undefined) {
             if (state.pendingInput.length) {
               const action = state.pendingInput.includes('approval') ? '审批' : '输入'
@@ -605,10 +620,15 @@ export class Delivery {
             return { status: 'cancelled', detail: last ? '该轮已取消。停止前 · ' + last : '该轮已取消' }
           }
           if (reason === 'blocked') return { status: 'blocked', detail: '目标会话拒绝继续执行' }
+          if (conflict && !mixed && reason === 'completed' && readProgress) {
+            const result = reportedResult(reply, '')
+            if (result.status === 'partial') return result
+          }
           if (conflict)
             return {
               status: 'review',
               detail: conflict,
+              ...(reason ? { ended: true as const } : {}),
               ...(wroteBeforeRead && !mixed
                 ? { progress: '写入工具返回正常，后续读取失败。请核对文件内容。' }
                 : {}),
@@ -620,10 +640,11 @@ export class Delivery {
                 .map((part: any) => part.text)
                 .join('') ?? ''
             const result = reportedResult(reply, body)
+            if (result.status === 'review') result.ended = true
             if (reply && result.status === 'review') result.answered = true
             return result
           }
-          return { status: 'review', detail: '待核对结果' }
+          return { status: 'review', detail: '待核对结果', ...(reason ? { ended: true as const } : {}) }
         }
       }
       if (!page.hasMore) return { status: 'review', detail: '未找到对应的输入记录' }

@@ -155,7 +155,7 @@ export function apply(ctx: any) {
   )
   register(
     'assistant_tasks',
-    '查询交办历史。hidden 为 true 的任务不计入当前看板，unread 仅表示有未读回执。completed 仅为执行者报告，closed 已结束跟踪，review 需核对，不可自动重派。',
+    '查询交办历史。hidden 为 true 的任务不计入当前看板，unread 仅表示有未读回执。completed 仅为执行者报告，closed 已结束跟踪，partial 是部分完成，review 需核对。ended 为 true 的旧轮已结束，用户明确追问时可以继续，禁止自动重派。',
     {},
     async (_a, caller, turn) => {
       const add = candidates(turn)
@@ -215,7 +215,7 @@ export function apply(ctx: any) {
   )
   register(
     'assistant_draft',
-    '只根据当前用户要求执行或起草。正文尽量逐字摘取用户原话。只在返回 executed 为 true 时报告执行。',
+    '只根据当前用户要求执行或起草。正文尽量逐字摘取用户原话。只在返回 executed 为 true 时报告执行。无限制模式每个目标合并为一项，按返回的 item 编号汇报。',
     {
       kind: 'message 一次消息，task 跟踪交办，write 新增或更正记忆，forget 删除记忆',
       'replaceId?': '改派尚未发送的任务时传原草稿 ID。已派任务不得重复派发',

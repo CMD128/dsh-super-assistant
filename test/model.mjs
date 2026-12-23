@@ -32,6 +32,8 @@ export async function model() {
       writer && last.includes('在雏鸟目录下创建 README.md') && !last.includes('tool_result')
         ? { tool: 'write', args: { file_path: '雏鸟/README.md', content: '启动成功' } }
         : trigger && model.commands.find((c) => last.includes(c.marker))
+    if (!trigger && !last.includes('tool_result') && last.includes('试读未生成的资料'))
+      command = { tool: 'read', args: { file_path: 'missing-fixture.md' } }
     if (command?.then) model.followup = command.then
     else if (
       last.includes('tool_result') &&
@@ -39,7 +41,7 @@ export async function model() {
       data.tools?.some((t) => t.name === 'assistant_session_control')
     ) {
       command = model.followup
-      model.followup = undefined
+      model.followup = command.then
     }
     const usage = { input_tokens: 10, output_tokens: 10 }
     const text =

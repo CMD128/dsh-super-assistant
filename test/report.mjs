@@ -120,6 +120,9 @@ export async function report({
   await page.locator('.gw-nav').getByText('设置').click()
   const mode = page.getByLabel('任务反馈方式')
   assert.equal(await mode.inputValue(), 'active')
+  const parallel = page.getByLabel('允许同一工作区的不同会话并行执行')
+  assert.equal(await parallel.isChecked(), false)
+  await parallel.check()
   await mode.selectOption('card')
   await page.getByText('卡片附带 AI 总结').waitFor()
   await mode.selectOption('board')
@@ -128,5 +131,6 @@ export async function report({
   await page.getByLabel('合并等待时间').selectOption('15')
   await page.getByText('保存设置', { exact: true }).click()
   await until(async () => (await snapshot()).settings.reportDelay === 15, '合并时间保存')
-  console.log('PASS 三种反馈设置可切换，默认主动汇报')
+  assert.equal((await snapshot()).settings.parallelSessions, true)
+  console.log('PASS 三种反馈设置可切换，默认主动汇报，同工作区并行需显式开启')
 }

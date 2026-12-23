@@ -1,6 +1,6 @@
 {
   "name": "dsh-gw-assistant",
-  "version": "0.8.0-alpha.2.3",
+  "version": "0.8.0-alpha.2.4",
   "description": "DSH 私人助理，带 Markdown 记忆、工作区交办与任务跟踪",
   "type": "module",
   "main": "./lib/index.js",

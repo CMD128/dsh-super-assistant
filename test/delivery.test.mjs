@@ -576,3 +576,44 @@ test('视频分析长答复的结论和文件路径能自动回传，超长时�
   assert.match((await delivered(text)).detail, /封面.png/)
   assert.match((await delivered(text.repeat(20))).detail, /原会话/)
 })
+
+test('带工具错误的原轮已结束只影响结论，丢失输入不能视作已结束', async () => {
+  const delivery = history([
+    start(1),
+    input('mine'),
+    { type: 'tool/result', data: { turn: 1, step: 1, message: { isError: true } } },
+    answer(1, '依据：report.md'),
+    end(1, 'completed'),
+  ])
+  const result = await delivery.inspect('s1', 'mine')
+  assert.equal(result.status, 'review')
+  assert.equal(result.ended, true)
+  assert.equal((await delivery.inspect('s1', 'lost')).ended, undefined)
+})
+
+test('仅同一检索在后续步骤成功且有交付依据时恢复，其他查询和写入错误仍需核对', async () => {
+  const run = (step, name, args, isError) => [
+    {
+      type: 'tool/call',
+      data: { turn: 1, step, callId: String(step), name, arguments: JSON.stringify({ query: args }) },
+    },
+    { type: 'tool/result', data: { turn: 1, step, message: { toolCallId: String(step), isError } } },
+  ]
+  for (const [name, query, reply, expected] of [
+    ['web_search', '甲', '依据：report.md', 'completed'],
+    ['web_search', '乙', '依据：report.md', 'review'],
+    ['web_search', '甲', '已完成', 'review'],
+    ['write', '甲', '依据：report.md', 'review'],
+    ['web_search', '乙', '部分完成，已保存摘要，外部数据未核实。', 'partial'],
+  ]) {
+    const delivery = history([
+      start(1),
+      input('mine'),
+      ...run(1, name, '甲', true),
+      ...run(2, name, query, false),
+      answer(1, reply),
+      end(1, 'completed'),
+    ])
+    assert.equal((await delivery.inspect('s1', 'mine', true)).status, expected)
+  }
+})

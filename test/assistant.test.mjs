@@ -2246,3 +2246,171 @@ test('仅看板结果正常保留一小时，没有聊天未读和额外调用',
   assert.equal(view.tasks.length, 1)
   assert.equal(app.watching(), false)
 })
+
+function multiWorkspace(config = {}) {
+  const { open, transport } = setup({
+    ...settings,
+    mode: 'unrestricted',
+    workspaces: [...settings.workspaces, { id: 'w2', read: true, deliver: true }],
+    ...config,
+  })
+  const app = open()
+  const sent = []
+  transport.send = async ({ sessionId, beforeSend, onDispatch }) => {
+    const ref = { sessionId, messageId: crypto.randomUUID() }
+    await beforeSend(ref)
+    onDispatch()
+    sent.push(sessionId)
+    return ref
+  }
+  const a = { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '让他再试一下再搜一次？' }
+  const b = { kind: 'task', workspaceId: 'w2', sessionId: 'b', body: '查一下模式加载失败' }
+  return { app, transport, sent, a, b }
+}
+
+test('同轮第一项投递受阻不留下审批，也不拦截另一工作区，重复工具调用只发一次', async () => {
+  const { app, sent, a, b } = multiWorkspace()
+  await app.submit((await app.propose('main', { ...a, body: '旧任务' })).id)
+  const turn = { text: '1.让他再试一下再搜一次？ 2.查一下模式加载失败' }
+  await assert.rejects(app.propose('main', a, turn), /待核对/)
+  const attempts = await Promise.allSettled([app.propose('main', b, turn), app.propose('main', b, turn)])
+  assert.equal(attempts.filter((r) => r.status === 'fulfilled' && r.value.executed).length, 1)
+  assert.deepEqual(sent, ['a', 'b'])
+  assert.deepEqual((await app.snapshot()).drafts, [])
+})
+
+test('已结束的待核对回执保留历史，允许用户追问，独立任务同时投递', async () => {
+  const { app, transport, sent, a, b } = multiWorkspace()
+  transport.inspect = async () => ({
+    status: 'review',
+    ended: true,
+    detail: '该轮有工具调用失败，请核对结果',
+  })
+  const first = await app.propose('main', { ...a, body: '调研' }, { text: '交办调研' })
+  const turn = { text: '1.让他再试一下再搜一次？ 2.查一下模式加载失败' }
+  const [retry, other] = await Promise.all([app.propose('main', a, turn), app.propose('main', b, turn)])
+  assert.deepEqual(sent.sort(), ['a', 'a', 'b'])
+  assert.notEqual(retry.taskId, other.taskId)
+  const tasks = await app.tasks()
+  assert.equal(tasks.find((t) => t.id === first.taskId).status, 'review')
+  assert.equal(tasks.find((t) => t.id === retry.taskId).previousTaskId, first.taskId)
+  assert.deepEqual((await app.snapshot()).drafts, [])
+})
+
+test('多项交办按回执编号控制原轮，省略编号、编号失效或目标已结束都不误停', async () => {
+  const { app, transport, a, b } = multiWorkspace()
+  const active = new Set(['a', 'b'])
+  transport.inspect = async (id) =>
+    active.has(id) ? { status: 'running', detail: '执行中' } : { status: 'completed', detail: '已完成' }
+  transport.live = async (sessionId, inputId) => ({ ref: { sessionId, inputId, start: 20 } })
+  const actions = []
+  transport.control = async (ref, action, check, caller, body) => {
+    assert(check())
+    actions.push([ref.sessionId, action, body])
+    return { state: 'requested' }
+  }
+  const turn = { text: '分别交办搜索和查模式' }
+  const first = await app.propose('main', a, turn)
+  const second = await app.propose('main', b, turn)
+  assert.deepEqual([first.item, second.item], [1, 2])
+  const say = (text) => app.command('main', { text }, turn)
+  assert.equal((await say('暂停一下吧')).state, 'choose')
+  assert.equal((await say('暂停第三项')).state, 'choose')
+  await say('给第一项补充要求：核对出处')
+  await say('让第二个停一下')
+  active.delete('b')
+  assert.equal((await say('暂停第2项')).state, 'choose')
+  assert.deepEqual(actions, [
+    ['a', 'append', '核对出处'],
+    ['b', 'stop', undefined],
+  ])
+})
+
+test('同工作区默认互斥，显式开启并行只允许不同会话，执行中目标仍拒绝重复交办', async () => {
+  for (const parallelSessions of [false, true]) {
+    const { app, transport, a, sent } = multiWorkspace({ parallelSessions })
+    transport.list = async () => ({
+      ...directory,
+      sessions: [...directory.sessions, { ...directory.sessions[1], id: 'c', title: '第二会话' }],
+    })
+    transport.inspect = async () => ({ status: 'running', detail: '处理中' })
+    const turn = { text: '分别交办两项工作' }
+    const results = await Promise.allSettled([
+      app.propose('main', a, turn),
+      app.propose('main', { ...a, sessionId: 'c' }, turn),
+    ])
+    assert.equal(results.filter((r) => r.status === 'fulfilled').length, parallelSessions ? 2 : 1)
+    await assert.rejects(app.propose('main', { ...a, sessionId: sent[0] }, { text: '再交办' }), /执行中/)
+    assert.equal(sent.length, parallelSessions ? 2 : 1)
+    assert.deepEqual((await app.snapshot()).drafts, [])
+  }
+})
+
+test('并发时先调用的目标查询较慢，编号仍按请求顺序，失败项不转指其他会话', async () => {
+  const { app, transport, a, b } = multiWorkspace()
+  const gate = Promise.withResolvers()
+  let first = true
+  transport.list = async () => {
+    if (first) {
+      first = false
+      await gate.promise
+    }
+    return directory
+  }
+  const turn = { text: '分别交办第一项和第二项' }
+  const pending = app.propose('main', a, turn)
+  const fast = await app.propose('main', b, turn)
+  gate.resolve()
+  const slow = await pending
+  assert.deepEqual([slow.item, fast.item], [1, 2])
+  const next = { text: '分别发给甲和乙' }
+  await assert.rejects(app.propose('main', { ...a, sessionId: '归档目标' }, next), /不可用/)
+  transport.inspect = async () => ({ status: 'completed', detail: '3 项测试通过' })
+  const sent = await app.propose('main', b, next)
+  assert.equal(sent.item, 2)
+  assert.equal((await app.command('main', { text: '暂停第一项' }, next)).state, 'choose')
+})
+
+test('原轮已结束且只记看板时，不再监听旧会话或反复翻查历史', async () => {
+  const { app, transport, a } = multiWorkspace({ reportMode: 'board' })
+  transport.inspect = async () => ({
+    status: 'review',
+    ended: true,
+    detail: '该轮有工具调用失败，请核对结果',
+  })
+  await app.propose('main', a, { text: '请交办检索' })
+  const [review] = await app.tasks()
+  assert.equal(app.watching('a'), false)
+  transport.inspect = async () => ({ status: 'review', detail: '未找到对应的输入记录' })
+  const [cached] = await app.tasks()
+  assert.equal(cached.receipt, review.receipt)
+  assert.equal(cached.detail, review.detail)
+})
+
+test('自动投递丢失回执时保留原任务，下一轮未核对到输入仍禁止重发', async () => {
+  const { app, transport, a, sent } = multiWorkspace()
+  const send = transport.send
+  transport.send = async (args) => {
+    await send(args)
+    throw Error('回执丢失')
+  }
+  await assert.rejects(app.propose('main', a, { text: '交办搜索' }), /丢失/)
+  const snap = await app.snapshot()
+  assert.equal(snap.drafts.length, 0)
+  assert.equal(snap.tasks.length, 1)
+  assert.equal(snap.tasks[0].status, 'review')
+  await assert.rejects(app.propose('main', a, { text: '再搜一次' }), /待核对/)
+  assert.deepEqual(sent, ['a'])
+})
+
+test('新会话的空目标和实际会话 ID 共用本轮防重复记录', async () => {
+  const { app, transport, a, sent } = multiWorkspace()
+  transport.inspect = async () => ({ status: 'completed', detail: '已完成' })
+  const send = transport.send
+  transport.send = (args) => send({ ...args, sessionId: 'a' })
+  const turn = { text: '开个新会话并交办查询' }
+  const created = await app.propose('main', { ...a, sessionId: '' }, turn)
+  assert.equal(created.sessionId, 'a')
+  await assert.rejects(app.propose('main', a, turn), /本轮已执行/)
+  assert.deepEqual(sent, ['a'])
+})

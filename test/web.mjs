@@ -1157,6 +1157,8 @@ try {
       return page
     },
   })
+  await (await import('./batch.mjs')).batch({ workspace, create, rpc, ask, model, snapshot, until })
+  await (await import('./retry.mjs')).retry({ workspace, create, rpc, ask, model, snapshot, until })
   const { report } = await import('./report.mjs')
   await report({
     workspace,

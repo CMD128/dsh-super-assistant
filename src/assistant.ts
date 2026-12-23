@@ -48,6 +48,7 @@ const settingsSchema = z.object({
   reportMode: reportMode.optional(),
   reportDelay: z.number().int().min(0).max(300).optional(),
   autoSummary: z.boolean().optional(),
+  parallelSessions: z.boolean().optional(),
   scheduleTime: z
     .string()
     .regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/)
@@ -88,6 +89,8 @@ export const recordSchema = z.discriminatedUnion('kind', [
     hidden: z.boolean().optional(),
     aiPending: z.boolean().optional(),
     answered: z.literal(true).optional(),
+    ended: z.literal(true).optional(),
+    previousTaskId: id.optional(),
     chatPending: z.boolean().optional(),
     reportMode: taskReportMode.optional(),
     wake: z.object({ id, after: revision }).optional(),
@@ -179,11 +182,15 @@ type Draft = (
 type Target = { sessionId: string; start: number; inputId: string }
 const sameTarget = (a: Target, b: Target) =>
   a.sessionId === b.sessionId && a.start === b.start && a.inputId === b.inputId
+type DeliverySlot = { workspaceId: string; sessionId: string; createdId?: string; taskId?: string }
 export type OwnerTurn = {
   targets?: Target[]
   taskId?: string
   text: string
   consumed?: boolean
+  deliveryCount?: number
+  deliveries?: DeliverySlot[]
+  controls?: DeliverySlot[]
   pendingDelivery?: string
 }
 const supplemental = /补充|追加|再加|再让|再帮|顺便|我更希望|改为重点|重点分析|还要|也要|再分析/
@@ -212,7 +219,7 @@ function allowsDelegation(draft: Draft, text: string) {
       draft.body.includes(clause) ? '' : clause,
     )
   }
-  return !/起草|草稿|先确认|不要|不得|不用|不必|不需要|不发送|不交办|别发|别交办|别建|别记|别动|暂不|先不|先别|只说|只问问|假设|如果|会怎么|发给哪|怎么做[？?]|[仅只](讨论|咨询)|不执行|别执行|do not|don't|draft only/i.test(
+  return !/起草|草稿|先确认|不要|不得|不用|不必|不需要|不发送|不交办|(?<!分)别发|(?<!分)别交办|别建|别记|别动|暂不|先不|先别|只说|只问问|假设|如果|会怎么|发给哪|怎么做[？?]|[仅只](讨论|咨询)|不执行|别执行|do not|don't|draft only/i.test(
     instruction,
   )
 }
@@ -308,7 +315,7 @@ function summary(t: Task) {
 }
 
 function finished(status: string) {
-  return ['failed', 'completed', 'cancelled', 'closed'].includes(status)
+  return ['failed', 'completed', 'partial', 'cancelled', 'closed'].includes(status)
 }
 // Reading a returned answer ends tracking. It does not certify the work.
 function endTracking(row: Task): Task {
@@ -522,9 +529,15 @@ export class Assistant {
       )
     const named = /^(?:请|帮我|请帮我)?(?:暂停|停止|中断)「([^」]+)」(?:会话)?[。！!]?$/u.exec(text)
     const report = /^(?:请)?(?:让它|让他|叫它)(?:先)?汇报(?:进展|一下)?[。！!]?$/u.test(text)
-    const append = /^补充要求[：:]\s*(.+)$/u.exec(text)
+    const numberedStop =
+      /^(?:请)?(?:暂停|停止|中断)第([一二三四五六七八九十]|[1-9]\d*)[个项](?:任务)?[。！!]?$/u.exec(text) ??
+      /^(?:请)?让第([一二三四五六七八九十]|[1-9]\d*)[个项](?:任务)?(?:停一下|暂停|停止)[。！!]?$/u.exec(text)
+    const numberedAppend =
+      /^(?:给)?第([一二三四五六七八九十]|[1-9]\d*)[个项](?:任务)?补充要求[：:]\s*(.+)$/u.exec(text)
+    const ordinal = numberedStop?.[1] ?? numberedAppend?.[1]
+    const append = numberedAppend?.[2] ?? /^补充要求[：:]\s*(.+)$/u.exec(text)?.[1]
     const summarize = /^(?:暂停|停下|停止|中断)(?:后|来，|，)让它总结(?:一下)?[。！!]?$/u.test(text)
-    if (!stop && !named && !report && !append && !summarize) return
+    if (!stop && !named && !report && !append && !summarize && !ordinal) return
     turn.consumed = true
     // A follow-up after a rejected control must not revive the fallback to another task.
     turn.targets = []
@@ -535,10 +548,15 @@ export class Assistant {
       const rows = (await this.directory()).sessions.filter((s) => s.title === named[1])
       const selected = rows.length === 1 ? await this.observation(rows[0].id, rows[0].workspaceId) : undefined
       targets = selected?.ref ? [selected.ref] : []
-    } else if (previous?.taskId) {
-      const live = (await this.tasks()).find((t) => t.id === previous.taskId && t.callerId === callerId)?.live
-        ?.ref
-      targets = live && !targets?.some((t) => !sameTarget(t, live)) ? [live] : []
+    } else if (ordinal || previous?.taskId || previous?.deliveryCount) {
+      const deliveries = previous?.deliveries ?? previous?.controls
+      if (ordinal) turn.controls = deliveries
+      const number = ordinal ? Number(ordinal) || '一二三四五六七八九十'.indexOf(ordinal) + 1 : 0
+      const taskId = ordinal
+        ? deliveries?.[number - 1]?.taskId
+        : (previous?.taskId ?? (previous?.deliveryCount === 1 ? deliveries?.[0]?.taskId : undefined))
+      const live = (await this.tasks()).find((t) => t.id === taskId && t.callerId === callerId)?.live?.ref
+      targets = live && (ordinal || !targets?.some((t) => !sameTarget(t, live))) ? [live] : []
     } else if (!targets) {
       targets = (await this.tasks())
         .filter((r) => r.callerId === callerId)
@@ -547,7 +565,7 @@ export class Assistant {
     turn.targets = [...targets]
     if (targets.length !== 1)
       return { state: 'choose', notice: '无法确定唯一可控的执行轮次。请点任务卡，或说“暂停「会话名」”。' }
-    if (append && this.config().settings.mode !== 'unrestricted' && sensitive.test(append[1]))
+    if (append && this.config().settings.mode !== 'unrestricted' && sensitive.test(append))
       return { state: 'confirm', notice: '涉及敏感内容，请在原会话核对并发送。' }
     if (summarize) {
       const { revision } = this.config()
@@ -575,16 +593,11 @@ export class Assistant {
       }
       const unchanged = () => valid() && !signal?.aborted && this.config().revision === revision
       if (!unchanged()) throw Error('目标或授权已变化，未追加总结请求')
-      this.drafts.set(draft.id, draft)
-      try {
-        await this.dispatch(draft, unchanged)
-        return { state: 'sent', notice: '原轮已中断，已单独交办总结，不重新执行原任务。' }
-      } finally {
-        this.drafts.delete(draft.id)
-      }
+      await this.dispatch(draft, { automatic: true, unchanged })
+      return { state: 'sent', notice: '原轮已中断，已单独交办总结，不重新执行原任务。' }
     }
     return this.control(
-      { ref: targets[0], action: report ? 'report' : append ? 'append' : 'stop', body: append?.[1] },
+      { ref: targets[0], action: report ? 'report' : append ? 'append' : 'stop', body: append },
       callerId,
     )
   }
@@ -694,7 +707,8 @@ export class Assistant {
       )
         continue
       if (
-        ['blocked', 'failed', 'review'].includes(t.status) ||
+        t.status === 'blocked' ||
+        (t.status === 'review' && !t.answered) ||
         (t.status === 'running' && batch.some((b) => b.workspaceId === t.workspaceId))
       )
         others.push(t)
@@ -852,7 +866,7 @@ export class Assistant {
         !task.syncError &&
         task.aiPending &&
         task.receipt &&
-        ['completed', 'failed', 'review', 'cancelled'].includes(task.status)
+        ['completed', 'partial', 'failed', 'review', 'cancelled'].includes(task.status)
       )
         await this.summarize(task)
     }
@@ -1435,7 +1449,7 @@ export class Assistant {
   }
 
   async propose(callerId: string, input: unknown, turn?: OwnerTurn) {
-    if (turn?.consumed) throw Error('本轮已执行或尝试过该操作，请先核对结果，勿重复提交')
+    if (turn?.consumed && !turn.deliveries) throw Error('本轮已执行或尝试过该操作，请先核对结果，勿重复提交')
     if (
       typeof input === 'object' &&
       input &&
@@ -1446,6 +1460,14 @@ export class Assistant {
     )
       return this.proposeEdit(callerId, input, turn)
     const request = proposal.parse(input)
+    // Only direct deliveries may share a user turn. Controls, schedules and writes stay exclusive.
+    const batch =
+      turn &&
+      this.config().settings.mode === 'unrestricted' &&
+      (request.kind === 'task' || request.kind === 'message')
+    if (turn?.consumed && !batch) throw Error('本轮已执行交办，请另行提出其他操作')
+    // Reserve positions before target lookups. A slow or rejected item must not renumber later controls.
+    const item = batch && turn ? (turn.deliveryCount = (turn.deliveryCount ?? 0) + 1) : undefined
     if (
       turn &&
       (request.kind === 'message' || request.kind === 'task') &&
@@ -1598,7 +1620,7 @@ export class Assistant {
       const body = deliveryBody(turn?.text ?? '', request.body)
       draft = { ...base, ...request, body, target, title: body.slice(0, 64) }
     }
-    if (turn?.consumed) throw Error('本轮已执行，请核对原操作')
+    if (turn?.consumed && !(batch && turn.deliveries)) throw Error('本轮已执行，请核对原操作')
     if (config.revision !== this.config().revision) throw Error('权限已变化')
     const unrestricted = config.settings.mode === 'unrestricted' && turn
     const needsReview =
@@ -1682,7 +1704,20 @@ export class Assistant {
         }
       }
       if (this.config().revision !== draft.revision) throw Error('权限已变化')
-      if (turn.consumed) throw Error('本轮已执行，勿重复提交')
+      if (turn.consumed && !(batch && turn.deliveries)) throw Error('本轮已执行，勿重复提交')
+      let slot: DeliverySlot | undefined
+      if (item !== undefined && (draft.kind === 'task' || draft.kind === 'message')) {
+        const deliveries = (turn.deliveries ??= [])
+        const { workspaceId, sessionId } = draft
+        if (
+          deliveries.some(
+            (d) => d.workspaceId === workspaceId && (d.sessionId === sessionId || d.createdId === sessionId),
+          )
+        )
+          throw Error('本轮已执行或尝试向这个目标投递，请核对回执，勿重复提交')
+        slot = { workspaceId, sessionId }
+        deliveries[item - 1] = slot
+      }
       turn.consumed = true
       if (draft.kind === 'project') {
         const created = await this.launch(draft)
@@ -1695,12 +1730,22 @@ export class Assistant {
           notice: draft.body ? '项目和会话已创建，首项任务已投递并跟踪' : '项目和空会话已创建',
         }
       }
-      this.drafts.set(draft.id, draft)
-      const ref = draft.kind === 'task' || draft.kind === 'message' ? await this.dispatch(draft) : undefined
-      if (draft.kind === 'task') turn.taskId = draft.id
-      if (draft.kind === 'write') await this.submit(draft.id)
+      let ref
+      if (draft.kind === 'task' || draft.kind === 'message') {
+        ref = await this.dispatch(draft, { automatic: true })
+        if (slot && !slot.sessionId) slot.createdId = ref.sessionId
+        if (draft.kind === 'task') {
+          if (slot) slot.taskId = draft.id
+          else turn.taskId = draft.id
+        }
+      }
+      if (draft.kind === 'write') {
+        this.drafts.set(draft.id, draft)
+        await this.submit(draft.id)
+      }
       return {
         ...ref,
+        item,
         state: draft.kind === 'task' ? 'tracking' : draft.kind === 'message' ? 'sent' : 'saved',
         ...(draft.kind === 'task' ? { taskId: draft.id } : {}),
         target: draft.target,
@@ -1768,21 +1813,32 @@ export class Assistant {
     return this.snapshot()
   }
 
-  private async dispatch(draft: Extract<Draft, { kind: 'message' | 'task' }>, unchanged?: () => boolean) {
+  private async dispatch(
+    draft: Extract<Draft, { kind: 'message' | 'task' }>,
+    { automatic, unchanged }: { automatic?: boolean; unchanged?: () => boolean } = {},
+  ) {
     const key = draft.id
     const { workspaceId, sessionId, callerId, body } = draft
     const target = await this.target(workspaceId, sessionId)
-    if (target !== draft.target || this.config().revision !== draft.revision || !this.drafts.has(key))
+    if (
+      target !== draft.target ||
+      this.config().revision !== draft.revision ||
+      (!automatic && !this.drafts.has(key))
+    )
       throw Error('授权或目标已变化，请重新提出')
     if (this.submitting.has(key)) throw Error('正在提交，请勿重复确认')
-    if (this.dispatching.has(workspaceId)) {
+    const parallel = this.config().settings.parallelSessions === true
+    const lock = JSON.stringify([workspaceId, parallel ? sessionId : ''])
+    const overlaps = (id: string) => !parallel || id === sessionId
+    if (this.dispatching.has(lock)) {
       this.drafts.delete(key)
       throw Error('该工作区正在投递，本次冲突请求已作废，请先核对任务清单')
     }
-    this.dispatching.add(workspaceId)
+    this.dispatching.add(lock)
     this.submitting.add(key)
     const track = draft.kind === 'task'
     const mode = draft.reportMode ?? this.config().settings.reportMode ?? 'active'
+    let previousTaskId: string | undefined
     const beforeSend = async (ref: { sessionId: string; messageId: string }) => {
       if (track)
         await this.store.put(key, {
@@ -1797,6 +1853,7 @@ export class Assistant {
               : draft.title.startsWith('@/')
                 ? '附件任务'
                 : draft.title,
+          previousTaskId,
           brief: draft.brief?.trim().slice(0, 120),
           reportMode: mode,
           aiPending: mode === 'card' && this.config().settings.autoSummary === true,
@@ -1806,9 +1863,11 @@ export class Assistant {
         })
       if (this.config().revision !== draft.revision) throw Error('授权已变化，未发送')
     }
+    let dispatched = false
     const onDispatch = () => {
       if (unchanged && !unchanged()) throw Error('执行现场已变化，未追加总结请求')
       if (this.config().revision !== draft.revision) throw Error('授权已变化，未发送')
+      dispatched = true
       // The point of no automatic retry. A lost reply after this point needs reconciliation.
       this.drafts.delete(key)
     }
@@ -1818,11 +1877,23 @@ export class Assistant {
           '\n取得阶段结果或遇到阻塞时，首行用一句话说明进展。同一操作反复返回相同结果时停止重复并说明原因。结束时给出结论、未完成项，另起一行写「依据：」并附实际结果或可核对的产物。只在本会话回复，系统负责通知发起人。'
         : body
     try {
-      if (track && (await this.directory()).sessions.some((s) => s.workspaceId === workspaceId && s.busy))
+      if (
+        track &&
+        (await this.directory()).sessions.some(
+          (s) => s.workspaceId === workspaceId && overlaps(s.id) && s.busy,
+        )
+      )
         throw Error('该工作区有普通会话正忙，请待其结束后再交办')
-      const active = (await this.tasks()).find((t) => t.workspaceId === workspaceId && !finished(t.status))
-      if (active) throw Error('工作区已有未结束或待核对任务，请先查看原任务 ' + active.id)
-      if (this.config().revision !== draft.revision || !this.drafts.has(key))
+      const tasks = await this.tasks()
+      const active = tasks.find(
+        (t) => t.workspaceId === workspaceId && overlaps(t.sessionId) && !finished(t.status) && !t.ended,
+      )
+      if (active) throw Error('工作区已有执行中或送达待核对的任务，未发送，请查看原任务 ' + active.id)
+      if (sessionId)
+        previousTaskId = tasks.find(
+          (t) => t.callerId === callerId && t.workspaceId === workspaceId && t.sessionId === sessionId,
+        )?.id
+      if (this.config().revision !== draft.revision || (!automatic && !this.drafts.has(key)))
         throw Error('授权已变化，未发送')
       const ref = await this.transport.send({
         callerId,
@@ -1837,10 +1908,10 @@ export class Assistant {
       return ref
     } catch (error) {
       // Delivery calls onDispatch after its last busy/ownership check, immediately before enqueue.
-      if (this.drafts.has(key) && track && this.store.get(key)) await this.store.delete(key)
+      if (!dispatched && track && this.store.get(key)) await this.store.delete(key)
       throw error
     } finally {
-      this.dispatching.delete(workspaceId)
+      this.dispatching.delete(lock)
       this.submitting.delete(key)
     }
   }
@@ -1928,7 +1999,7 @@ export class Assistant {
     for (const [, row] of this.store.entries()) {
       if (
         row.kind === 'task' &&
-        (!finished(row.status) ||
+        ((!finished(row.status) && !row.ended) ||
           row.chatPending ||
           row.wake ||
           (row.status !== 'closed' && row.aiPending && row.receipt)) &&
@@ -1943,7 +2014,7 @@ export class Assistant {
   }
   private checking = new Map<string, Promise<Observed>>()
   private async reconcile(row: Task, revision: number): Promise<Observed> {
-    if (finished(row.status)) return row
+    if (finished(row.status) || row.ended) return row
     const readProgress = this.config().settings.workspaces.some((w) => w.id === row.workspaceId && w.read)
     let result
     try {
@@ -1969,7 +2040,8 @@ export class Assistant {
       row.detail !== update.detail ||
       row.status !== update.status ||
       row.repeat !== repeat ||
-      row.answered !== update.answered
+      row.answered !== update.answered ||
+      row.ended !== update.ended
     ) {
       task = await this.changeTask(row.id, (current) => {
         if (
@@ -1983,6 +2055,14 @@ export class Assistant {
           !(current.reportMode === 'errors' && update.status === 'completed') &&
           current.feedback !== 'brief' &&
           !(current.feedback === 'auto' && update.status === 'completed')
+        // Learning that an old turn ended changes availability, not its receipt.
+        if (
+          current.status === 'review' &&
+          update.status === 'review' &&
+          current.detail === update.detail &&
+          current.answered === update.answered
+        )
+          return { ...current, ended: update.ended }
         // A pre-upgrade review may already be read. Enrich it without a new receipt.
         if (
           current.status === 'review' &&
@@ -1992,6 +2072,7 @@ export class Assistant {
         ) {
           const enriched = {
             ...current,
+            ended: update.ended,
             answered: true as const,
             chatPending: report && !current.wake && !current.reportStatus,
           }
@@ -1999,7 +2080,8 @@ export class Assistant {
         }
         const notify =
           readProgress &&
-          (warning || ['completed', 'cancelled', 'failed', 'review', 'blocked'].includes(update.status))
+          (warning ||
+            ['completed', 'partial', 'cancelled', 'failed', 'review', 'blocked'].includes(update.status))
         const urgent =
           !!warning ||
           ['failed', 'blocked', 'cancelled'].includes(update.status) ||
@@ -2011,6 +2093,7 @@ export class Assistant {
           ...current,
           ...update,
           answered: update.answered,
+          ended: update.ended,
           chatPending: Boolean(
             report &&
             notify &&
@@ -2189,6 +2272,7 @@ export class Assistant {
         status: t.status,
         workspace: workspaces.find((w) => w.id === t.workspaceId)?.name,
         live: t.live,
+        answered: t.answered,
         summary: t.syncError ?? summary(t),
         hideAt: hideAt(t, settings.autoHide),
       }))

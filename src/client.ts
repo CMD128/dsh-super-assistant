@@ -11,6 +11,7 @@ type Settings = {
   reportMode?: 'active' | 'card' | 'board'
   reportDelay?: number
   autoSummary?: boolean
+  parallelSessions?: boolean
   scheduleTime?: string
   autoHide?: 'now' | 'hour' | 'day' | 'never'
   mode?: 'confirm' | 'assistant' | 'unrestricted'
@@ -86,6 +87,7 @@ type Snapshot = {
     detail: string
     syncError?: string
     status: string
+    answered?: boolean
     updatedAt: number
     receipt?: number
     hideAt?: number
@@ -115,6 +117,7 @@ const states: Record<string, string> = {
   cancelled: '已取消',
   review: '待核对',
   completed: '执行方报完成',
+  partial: '部分完成',
   closed: '已结束跟踪',
 }
 const confirmLabels = {
@@ -1122,7 +1125,7 @@ function factory(require: (id: 'react') => typeof React) {
             title: '需要你处理',
             items: current.filter(needsAction),
           },
-          { title: '已结束', items: current.filter((t) => t.canHide && !needsAction(t)) },
+          { title: '已结束', items: current.filter((t) => !inProgress(t) && !needsAction(t)) },
         ]
         const visible = history ? [{ title: '已隐藏', items: hidden }] : groups
         const switchList = (v: boolean) => {
@@ -1584,6 +1587,22 @@ function factory(require: (id: 'react') => typeof React) {
                     : value.mode === 'assistant'
                       ? '普通偏好、明确的原话交办和已授权的新项目可直接执行。删除、敏感内容或目标不清时保留草稿。'
                       : '新建项目、写记忆、发送消息和交办都需要在「任务」页确认。',
+                ),
+                h(
+                  'label',
+                  null,
+                  h('input', {
+                    type: 'checkbox',
+                    checked: !!value.parallelSessions,
+                    onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                      change({ parallelSessions: e.target.checked }),
+                  }),
+                  '允许同一工作区的不同会话并行执行',
+                ),
+                h(
+                  'p',
+                  null,
+                  '不同工作区可同时交办。开启后，同一目录下的会话也可能同时修改文件，请避免让它们改动同一文件。',
                 ),
               ),
               h(
@@ -2427,11 +2446,11 @@ function factory(require: (id: 'react') => typeof React) {
     let feed: Feed | undefined
     let failure = ''
     const useFeed = () => useSyncExternalStore(subscribe, () => feed ?? failure)
-    type TaskState = { status: string; live?: { alert: boolean } }
+    type TaskState = { status: string; answered?: boolean; live?: { alert: boolean } }
     const inProgress = (t: TaskState) =>
       !needsAction(t) && ['pending', 'running', 'delivered'].includes(t.status)
     const needsAction = (t: TaskState) =>
-      !!t.live?.alert || ['blocked', 'failed', 'review'].includes(t.status)
+      !!t.live?.alert || t.status === 'blocked' || (t.status === 'review' && !t.answered)
     function FloatingMonitor({ sessionId }: { sessionId: string }) {
       const mounted = useSyncExternalStore(right.mounted.subscribe, right.mounted.getSnapshot)
       return useContext(HomeContext) || mounted !== sessionId

@@ -75,7 +75,18 @@ export async function navigation({ page, main, rpc, snapshot }) {
   const stub = async (route) => {
     const response = await route.fetch()
     const json = await response.json()
-    json.result.value.tasks = [warning]
+    json.result.value.tasks = [
+      warning,
+      ...['failed', 'partial', 'review'].map((status) => ({
+        ...cancelled,
+        id: status,
+        title: '历史记录 ' + status,
+        status,
+        hideAt: undefined,
+        answered: status === 'review',
+        canHide: status !== 'review',
+      })),
+    ]
     await route.fulfill({ response, json })
   }
   await page.route('**/api/gwAssistant/snapshot', stub)
@@ -90,6 +101,10 @@ export async function navigation({ page, main, rpc, snapshot }) {
   const lane = page.locator('.gw-lane').filter({ hasText: warning.title })
   await lane.first().waitFor()
   assert.match(await lane.locator('h4').innerText(), /需要你处理/)
+  const ended = page.locator('.gw-lane').filter({ hasText: '历史记录 partial' })
+  assert.match(await ended.locator('h4').innerText(), /已结束/)
+  assert.equal(await ended.locator('.gw-task').count(), 3)
+  console.log('PASS 普通失败、部分完成及已有答复不占待处理数，仍可从已结束查看')
   await page.screenshot({ path: 'artifacts/重复提醒-看板.png' })
   // Last page with intercepted refreshes. Let intercepted refreshes finish before stopping DSH.
   await page.unrouteAll({ behavior: 'wait' })
