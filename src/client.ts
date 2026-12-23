@@ -24,6 +24,7 @@ type Settings = {
 const tabs = ['首页', '任务', '项目', '设置'] as const
 type Tab = (typeof tabs)[number]
 type PageLocation = {
+  monitorSession?: string
   composer?: boolean
   tab: Tab
   projectId?: string
@@ -37,6 +38,7 @@ type PageProps = {
   SessionProvider?: any
   renderSlot?: (name: string, props: object) => React.ReactNode
   embedded?: boolean
+  monitor?: { sessionId: string; close?: () => void }
   initial?: PageLocation
   renderFactorySlot: (
     name: string,
@@ -197,6 +199,7 @@ function factory(require: (id: 'react') => typeof React) {
     useContext,
     useState,
     useEffect,
+    useLayoutEffect,
     useRef,
     Fragment,
     useSyncExternalStore,
@@ -633,7 +636,7 @@ function factory(require: (id: 'react') => typeof React) {
       )
     }
     function Page(host: PageProps) {
-      const { embedded = false, initial, renderFactorySlot } = host
+      const { embedded = false, initial, renderFactorySlot, monitor } = host
       const [generating, setGenerating] = useState(false)
       async function generateBrief() {
         if (generating) return
@@ -658,6 +661,7 @@ function factory(require: (id: 'react') => typeof React) {
       const [keepSchedules, setKeepSchedules] = useState(false)
       const [edit, setEdit] = useState<{ settings: Settings; revision: number }>()
       const [tab, setTab] = useState<Tab>(embedded ? '设置' : (initial?.tab ?? '首页'))
+      const overview = !!monitor && tab === '首页'
       const composer = initial?.composer === true
       const [chatId, setChatId] = useState(initial?.chatId ?? '')
       const [watching, setWatching] = useState(false)
@@ -665,6 +669,21 @@ function factory(require: (id: 'react') => typeof React) {
       const projectsTab = tab === '项目'
       const container = useRef<HTMLDivElement>(null)
       const restore = useRef(initial?.scroll)
+      // DSH portals its directory browser to document.body, outside the native
+      // modal's interactive subtree. Let the picker own focus until it closes.
+      useLayoutEffect(() => {
+        if (picker === undefined) return
+        const drawer = container.current?.closest('dialog.gw-drawer') as HTMLDialogElement | null
+        if (!drawer?.open) return
+        drawer.close()
+        drawer.show()
+        return () => {
+          if (!drawer.isConnected || !drawer.open) return
+          drawer.close()
+          drawer.showModal()
+        }
+      }, [picker])
+      const reveal = useRef<string | undefined>(undefined)
       const requestId = useRef(0)
       const synced = useRef(storeVersion)
       const [reading, setReading] = useState(false)
@@ -715,8 +734,9 @@ function factory(require: (id: 'react') => typeof React) {
           synced.current = version
           const snapshot: Snapshot = result.value
           // The other device can archive or restore a result before this page opens.
-          if (!data && initial?.expanded) {
-            const target = snapshot.tasks.find((t) => t.id === initial.expanded)
+          const focus = reveal.current ?? (!data && initial?.expanded)
+          if (focus) {
+            const target = snapshot.tasks.find((t) => t.id === focus)
             if (target) setHistory((target.hideAt ?? Infinity) <= Date.now())
           }
           setData(snapshot)
@@ -756,17 +776,22 @@ function factory(require: (id: 'react') => typeof React) {
         }
       }
       useEffect(() => {
-        void run('snapshot')
+        if (!overview) void run('snapshot')
       }, [])
       useEffect(() => {
-        if (!data || !container.current || restore.current === undefined) return
+        if (!container.current || (!overview && !data)) return
+        if (reveal.current && tab === '任务' && !reading) {
+          container.current.querySelector('.gw-expanded')?.scrollIntoView({ block: 'start' })
+          reveal.current = undefined
+        }
+        if (restore.current === undefined) return
         container.current.scrollTop = restore.current
         restore.current = undefined
-      }, [data])
+      }, [data, tab, reading])
 
       // Refresh visible snapshots without overwriting unsaved settings or manual actions.
       useEffect(() => {
-        if (!data || (settingsTab && edit) || pending || reading || generating) return
+        if (overview || !data || (settingsTab && edit) || pending || reading || generating) return
         let stopped = false,
           loading = false
         let timer: number | undefined
@@ -843,10 +868,11 @@ function factory(require: (id: 'react') => typeof React) {
         setNotice('')
         setError('')
         if (container.current) container.current.scrollTop = 0
-        if (next !== '设置' || !data) void refresh()
+        if (monitor && next === '首页') return
+        if (next !== '设置' || !data || (monitor && !edit)) void refresh()
       }
-      function inspect(id: string) {
-        visit(id, {
+      function position(): PageLocation {
+        return {
           tab,
           composer,
           chatId,
@@ -855,7 +881,19 @@ function factory(require: (id: 'react') => typeof React) {
           history,
           expanded,
           scroll: container.current?.scrollTop,
-        })
+        }
+      }
+      function inspect(id: string) {
+        monitor?.close?.()
+        if (id === monitor?.sessionId) return
+        visit(id, { ...position(), monitorSession: monitor?.sessionId })
+      }
+      function viewTask(id?: string) {
+        reveal.current = id
+        setExpanded(id ?? '')
+        setHistory(false)
+        setCollapsed(false)
+        selectTab('任务')
       }
       const main = data?.sessions.find((s) => s.id === data.settings.main && s.assistant)
       const homeId = data ? main?.id : earlyMain
@@ -875,7 +913,14 @@ function factory(require: (id: 'react') => typeof React) {
             'div',
             { className: 'gw-row' },
             h('h3', null, preview ? '近期计划' : '定时任务', h('small', null, display.length)),
-            button('管理自动化任务', () => ctx.layout.selectPanel('schedules'), 'gw-link'),
+            button(
+              '管理自动化任务',
+              () => {
+                monitor?.close?.()
+                ctx.layout.selectPanel('schedules')
+              },
+              'gw-link',
+            ),
           ),
           snap.planError && h('p', { role: 'alert' }, snap.planError),
           ...display.map((p) =>
@@ -2166,7 +2211,11 @@ function factory(require: (id: 'react') => typeof React) {
       }
       return h(
         'div',
-        { ref: container, className: 'gw-assist' + (embedded ? ' gw-embedded' : '') },
+        {
+          ref: container,
+          className: 'gw-assist' + (embedded ? ' gw-embedded' : monitor ? ' gw-monitor' : ''),
+          'aria-label': monitor ? '助理监视栏' : undefined,
+        },
         h('style', null, css),
         h(
           'div',
@@ -2174,40 +2223,41 @@ function factory(require: (id: 'react') => typeof React) {
           h(
             'div',
             { className: 'gw-head' },
-            h(
-              'div',
-              { className: 'gw-row' },
-              h('h2', null, '私人助理'),
-              !embedded && composer && homeId && tab === '首页'
-                ? h(
-                    'div',
-                    { className: 'gw-row gw-chat-actions' },
-                    button(
-                      chatting ? '收起对话' : '展开对话',
-                      () => {
-                        setWatching(false)
-                        setChatId(chatting ? '' : homeId)
-                      },
-                      'gw-primary',
-                    ),
-                    button('打开主会话', () => enter(homeId), 'gw-link', icon('M5 19L19 5M6 5h13v13', 14)),
-                  )
-                : !embedded &&
-                    data &&
-                    button(
-                      main ? (tab === '首页' ? '打开主会话' : '返回主会话') : '新建助理会话',
-                      main ? () => enter(main.id) : start,
-                      'gw-primary',
-                      icon(
-                        main
-                          ? tab === '首页'
-                            ? 'M5 19L19 5M6 5h13v13'
-                            : 'M10 5l-7 7 7 7M3 12h18'
-                          : 'M4 5h16v12H9l-5 4V5Zm4 5h8',
-                        16,
+            !monitor &&
+              h(
+                'div',
+                { className: 'gw-row' },
+                h('h2', null, '私人助理'),
+                !embedded && composer && homeId && tab === '首页'
+                  ? h(
+                      'div',
+                      { className: 'gw-row gw-chat-actions' },
+                      button(
+                        chatting ? '收起对话' : '展开对话',
+                        () => {
+                          setWatching(false)
+                          setChatId(chatting ? '' : homeId)
+                        },
+                        'gw-primary',
                       ),
-                    ),
-            ),
+                      button('打开主会话', () => enter(homeId), 'gw-link', icon('M5 19L19 5M6 5h13v13', 14)),
+                    )
+                  : !embedded &&
+                      data &&
+                      button(
+                        main ? (tab === '首页' ? '打开主会话' : '返回主会话') : '新建助理会话',
+                        main ? () => enter(main.id) : start,
+                        'gw-primary',
+                        icon(
+                          main
+                            ? tab === '首页'
+                              ? 'M5 19L19 5M6 5h13v13'
+                              : 'M10 5l-7 7 7 7M3 12h18'
+                            : 'M4 5h16v12H9l-5 4V5Zm4 5h8',
+                          16,
+                        ),
+                      ),
+              ),
             h(
               'div',
               { className: 'gw-row gw-nav' },
@@ -2223,17 +2273,57 @@ function factory(require: (id: 'react') => typeof React) {
                       'aria-current': name === tab ? 'page' : undefined,
                       className: name === tab ? 'gw-selected' : '',
                     },
-                    name === '设置' &&
+                    !monitor &&
+                      name === '设置' &&
                       icon(
                         'M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2M19 12a7 7 0 1 1-14 0 7 7 0 1 1 14 0M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
                         16,
                       ),
-                    name,
+                    monitor && name === '首页' ? '概览' : name,
                   ),
                 ),
-              !embedded && edit && h('small', null, '尚未保存'),
-              (!edit || !settingsTab) &&
-                button('刷新', refresh, 'gw-refresh', icon('M20 10a8 8 0 1 0-1 7M20 4v6h-6', 15)),
+              !embedded && !monitor && edit && h('small', null, '尚未保存'),
+              monitor
+                ? h(
+                    'div',
+                    { className: 'gw-panel-actions' },
+                    (!edit || !settingsTab) &&
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          title: '刷新',
+                          'aria-label': '刷新',
+                          disabled: pending,
+                          onClick: overview ? () => activity('') : refresh,
+                        },
+                        icon('M20 10a8 8 0 1 0-1 7M20 4v6h-6', 16),
+                      ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        title: '打开工作台',
+                        'aria-label': '打开工作台',
+                        onClick: () => {
+                          monitor.close?.()
+                          showPage({ ...position(), scroll: undefined })
+                        },
+                      },
+                      icon(
+                        'M14 4h6v6M20 4L9 15M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5',
+                        16,
+                      ),
+                    ),
+                    monitor.close &&
+                      h(
+                        'button',
+                        { type: 'button', title: '关闭', 'aria-label': '关闭', onClick: monitor.close },
+                        icon('M6 6L18 18M6 18L18 6', 16),
+                      ),
+                  )
+                : (!edit || !settingsTab) &&
+                    button('刷新', refresh, 'gw-refresh', icon('M20 10a8 8 0 1 0-1 7M20 4v6h-6', 15)),
             ),
           ),
           h(
@@ -2246,20 +2336,22 @@ function factory(require: (id: 'react') => typeof React) {
               pending ? '正在更新…' : !data && !earlyMain && reading ? '正在读取…' : notice,
             ),
           ),
-          !data && earlyMain && tab === '首页'
-            ? h(
-                'div',
-                { className: 'gw-home' },
-                h(Composer, {
-                  key: earlyMain,
-                  id: earlyMain,
-                  host,
-                  text: '有什么想交给我？',
-                  chatting,
-                  setChatId,
-                }),
-              )
-            : data &&
+          overview && monitor
+            ? h(MonitorOverview, { ...monitor, viewTask, inspect })
+            : !data && earlyMain && tab === '首页'
+              ? h(
+                  'div',
+                  { className: 'gw-home' },
+                  h(Composer, {
+                    key: earlyMain,
+                    id: earlyMain,
+                    host,
+                    text: '有什么想交给我？',
+                    chatting,
+                    setChatId,
+                  }),
+                )
+              : data &&
                 (tab === '首页'
                   ? home(data)
                   : settingsTab
@@ -2283,8 +2375,8 @@ function factory(require: (id: 'react') => typeof React) {
     }
 
     // Only visits made through an assistant card own a return path. No browser-wide history.
-    let trip: { target: string; from: PageLocation | '监视' } | undefined
-    function visit(target: string, from: PageLocation | '监视') {
+    let trip: { target: string; from: PageLocation } | undefined
+    function visit(target: string, from: PageLocation) {
       trip = { target, from }
       open(target)
     }
@@ -2295,6 +2387,7 @@ function factory(require: (id: 'react') => typeof React) {
     )
     let main = ''
     let intent: { id: string; drawer: boolean } | undefined
+    let returnToMonitor: PageLocation | undefined
     const listeners = new Set<() => void>()
     function subscribe(fn: () => void) {
       listeners.add(fn)
@@ -2306,9 +2399,9 @@ function factory(require: (id: 'react') => typeof React) {
       feed = undefined
       listeners.forEach((fn) => fn())
     }
-    function enter(id: string, drawer = false) {
+    function enter(id: string) {
       updateMain(id)
-      intent = { id, drawer }
+      intent = { id, drawer: false }
       open(id)
     }
     // DSH's list phases stay ready after the first load. Subscribe to the
@@ -2513,13 +2606,14 @@ function factory(require: (id: 'react') => typeof React) {
       !needsAction(t) && ['pending', 'running', 'delivered'].includes(t.status)
     const needsAction = (t: TaskState) =>
       !!t.live?.alert || t.status === 'blocked' || (t.status === 'review' && !t.answered)
-    function FloatingMonitor({ sessionId }: { sessionId: string }) {
+    type MonitorProps = Pick<PageProps, 'renderFactorySlot'> & { sessionId: string; close?: () => void }
+    function FloatingMonitor({ sessionId, renderFactorySlot }: MonitorProps) {
       const mounted = useSyncExternalStore(right.mounted.subscribe, right.mounted.getSnapshot)
       return useContext(HomeContext) || mounted !== sessionId
         ? null
-        : h(ChatMonitor, { key: sessionId, sessionId })
+        : h(ChatMonitor, { key: sessionId, sessionId, renderFactorySlot })
     }
-    function ChatMonitor({ sessionId }: { sessionId: string }) {
+    function ChatMonitor({ sessionId, renderFactorySlot }: MonitorProps) {
       const current = useSyncExternalStore(subscribe, () => main)
       const mounted = useSyncExternalStore(right.mounted.subscribe, right.mounted.getSnapshot)
       const desktop = useSyncExternalStore(
@@ -2550,8 +2644,11 @@ function factory(require: (id: 'react') => typeof React) {
         if (intent?.id === sessionId) {
           const restoreDrawer = intent.drawer
           intent = undefined
-          if (desktop) right.openTab(pkg)
-          else if (restoreDrawer) drawer.current?.showModal()
+          if (desktop && sessionId === main) right.openTab(pkg)
+          else if (restoreDrawer) {
+            setExpanded(true)
+            drawer.current?.showModal()
+          }
         }
       }, [active, desktop, sessionId])
       useEffect(() => {
@@ -2644,7 +2741,7 @@ function factory(require: (id: 'react') => typeof React) {
           : [waiting && waiting + ' 待处理', running && running + ' 进行中'].filter(Boolean).join(' · ') ||
             (value.reports.length ? value.reports.length + ' 未读' : '空闲')
       const useDrawer = !desktop || sessionId !== current
-      const label = from ? '返回' + (from === '监视' ? from : from.tab) : '任务 · ' + count
+      const label = from ? '返回' + (from.monitorSession ? '监视' : from.tab) : '任务 · ' + count
       const compactLabel = waiting && running ? '待办 ' + waiting + ' · 在办 ' + running : count
       return h(
         Fragment,
@@ -2676,8 +2773,11 @@ function factory(require: (id: 'react') => typeof React) {
             'aria-label': label,
             onClick: () => {
               if (from) {
-                if (from === '监视') enter(main, true)
-                else showPage(from)
+                if (from.monitorSession) {
+                  returnToMonitor = from
+                  intent = { id: from.monitorSession, drawer: true }
+                  open(from.monitorSession)
+                } else showPage(from)
               } else if (useDrawer) {
                 setExpanded(true)
                 drawer.current?.showModal()
@@ -2698,36 +2798,45 @@ function factory(require: (id: 'react') => typeof React) {
               ref: drawer,
               'aria-label': '助理监视',
               className: 'gw-drawer',
-              onClose: () => setExpanded(false),
+              onClose: () => {
+                if (!drawer.current?.open) setExpanded(false)
+              },
               onClick: (e: React.MouseEvent) => {
                 if (e.target === drawer.current) drawer.current.close()
               },
             },
-            h(Monitor, { sessionId, close: () => drawer.current?.close() }),
+            expanded && h(Monitor, { sessionId, renderFactorySlot, close: () => drawer.current?.close() }),
           ),
       )
     }
-    function Monitor({ sessionId, close }: { sessionId: string; close?: () => void }) {
-      const data = useFeed()
+    function Monitor({ sessionId, close, renderFactorySlot }: MonitorProps) {
       const mounted = useSyncExternalStore(right.mounted.subscribe, right.mounted.getSnapshot)
+      const current = useSyncExternalStore(subscribe, () => main)
+      const initial = returnToMonitor?.monitorSession === sessionId ? returnToMonitor : undefined
+      useEffect(() => {
+        if (initial && mounted === sessionId && (close || current === sessionId)) returnToMonitor = undefined
+      }, [initial, mounted, sessionId, close, current])
       if (mounted !== sessionId) return null
-      if (sessionId !== main && !close)
-        return main
+      if (sessionId !== current && !close)
+        return current
           ? h('button', { onClick: () => showPage('chat') }, '返回主会话')
           : h('button', { onClick: () => showPage({ tab: '首页' }) }, '打开工作台')
-      const link = (label: string, action: () => void) =>
-        h(
-          'button',
-          {
-            type: 'button',
-            className: 'gw-link',
-            onClick: () => {
-              close?.()
-              action()
-            },
-          },
-          label,
-        )
+      return h(Page, { key: sessionId, monitor: { sessionId, close }, renderFactorySlot, initial })
+    }
+    function MonitorOverview({
+      sessionId,
+      close,
+      viewTask,
+      inspect,
+    }: {
+      sessionId: string
+      close?: () => void
+      viewTask: (id?: string) => void
+      inspect: (id: string) => void
+    }) {
+      const data = useFeed()
+      const link = (label: string, onClick: () => void) =>
+        h('button', { type: 'button', className: 'gw-link', onClick }, label)
       function content(value: Feed) {
         function tasks(rows: Feed['tasks']) {
           return rows.map((t) =>
@@ -2740,10 +2849,15 @@ function factory(require: (id: 'react') => typeof React) {
                 h('small', null, t.workspace, ' · ', t.sessionId.slice(-6)),
                 h('span', { className: 'gw-badge', 'data-status': t.status }, states[t.status]),
               ),
-              h('strong', null, t.title),
-              t.summary !== t.title && h('p', null, t.summary),
+              h(
+                'button',
+                { type: 'button', className: 'gw-peek', onClick: () => viewTask(t.id) },
+                h('strong', null, t.title),
+                t.summary !== t.title && h('span', { className: 'gw-peek-summary' }, t.summary),
+                h('span', { className: 'gw-more' }, '查看详情', icon('M9 6l6 6-6 6', 13)),
+              ),
               h(Controls, { live: t.live }),
-              link('进入会话', () => visit(t.sessionId, '监视')),
+              link('进入会话', () => inspect(t.sessionId)),
             ),
           )
         }
@@ -2758,7 +2872,7 @@ function factory(require: (id: 'react') => typeof React) {
               'section',
               null,
               h('h3', null, '需要你处理'),
-              value.drafts > 0 && link(value.drafts + ' 份草稿待确认', () => showPage({ tab: '任务' })),
+              value.drafts > 0 && link(value.drafts + ' 份草稿待确认', () => viewTask()),
               ...tasks(attention),
             ),
           h(
@@ -2802,7 +2916,7 @@ function factory(require: (id: 'react') => typeof React) {
                 h('strong', null, p.title || '暂无会话'),
                 p.goal && h('p', null, '目标 · ', p.goal),
                 p.update && h('p', null, '进展 · ', p.update),
-                p.target && link('进入会话', () => visit(p.target!, '监视')),
+                p.target && link('进入会话', () => inspect(p.target!)),
               ),
             ),
           ),
@@ -2810,28 +2924,13 @@ function factory(require: (id: 'react') => typeof React) {
       }
       return h(
         'div',
-        { className: 'gw-assist gw-monitor', 'aria-label': '助理监视栏' },
-        h('style', null, css),
-        h(
-          'div',
-          { className: 'gw-row gw-shortcuts' },
-          main && sessionId !== main && link('主会话', () => open(main)),
-          ...tabs.map((tab) =>
-            h(
-              'button',
-              {
-                key: tab,
-                onClick: () => {
-                  close?.()
-                  showPage({ tab })
-                },
-              },
-              tab,
-            ),
-          ),
-          h('button', { className: 'gw-link', onClick: () => activity('') }, '刷新'),
-          close && h('button', { className: 'gw-link', onClick: close }, '关闭'),
-        ),
+        { className: 'gw-overview' },
+        main &&
+          sessionId !== main &&
+          link('主会话', () => {
+            close?.()
+            open(main)
+          }),
         typeof data === 'string' ? h('p', null, data || '正在读取…') : content(data),
       )
     }

@@ -105,7 +105,7 @@ export async function receipts({ restart, workspace, create, ask, rpc, snapshot,
   await peer.locator('.gw-switch').getByText('当前 1', { exact: true }).click()
   await tile.getByText('隐藏', { exact: true }).click()
   await monitorCard.waitFor({ state: 'hidden' })
-  await page.locator('.gw-monitor:visible').getByText('关闭', { exact: true }).first().click()
+  await page.locator('.gw-monitor:visible').getByRole('button', { name: '关闭', exact: true }).first().click()
   await peer.close()
   console.log('PASS 独立双端同步已读、恢复和再次隐藏，未手动刷新')
 

@@ -161,21 +161,28 @@ export const css = `
   .gw-assist .gw-task .gw-row:last-child { flex-wrap:wrap; gap:4px }
 }
 
-.gw-assist.gw-monitor { padding:6px 16px 60px; font-size:13px }
-.gw-assist:not(.gw-embedded) .gw-head, .gw-assist.gw-monitor .gw-shortcuts {
+.gw-assist:not(.gw-embedded) .gw-head {
   position:sticky; top:0; z-index:2; padding-top:6px; background:var(--dsw-alias-bg-base,#fafbfc)
 }
 .gw-assist:not(.gw-embedded) { scroll-padding-top:110px }
-.gw-assist.gw-monitor { scroll-padding-top:58px }
-.gw-assist.gw-monitor .gw-shortcuts { padding-bottom:6px; justify-content:flex-start; gap:6px; flex-wrap:wrap }
-.gw-assist.gw-monitor .gw-shortcuts button { min-height:36px; padding:5px 9px }
-.gw-assist.gw-monitor .gw-shortcuts .gw-link { padding:5px 4px }
-.gw-assist.gw-monitor .gw-shortcuts button:not(.gw-link)+.gw-link { margin-left:auto }
-.gw-assist.gw-monitor section { margin:20px 0 }
-.gw-assist.gw-monitor h3 { font-size:14px; margin:0 0 8px }
-.gw-assist.gw-monitor article { padding:12px; border-radius:12px; margin:8px 0 }
-.gw-assist.gw-monitor strong,.gw-assist.gw-monitor article p { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; margin:5px 0 }
-.gw-assist.gw-monitor .gw-link { font-size:13px; padding:4px 0; min-height:30px }
+.gw-assist.gw-monitor { scroll-padding-top:54px; font-size:13px }
+.gw-monitor .gw-page { max-width:none; padding:0 clamp(10px,3cqw,18px) 24px }
+.gw-monitor .gw-row.gw-nav { margin-top:0; gap:0; flex-wrap:wrap }
+.gw-monitor .gw-nav button { min-height:38px; padding:6px clamp(6px,2cqw,12px); white-space:nowrap }
+.gw-monitor .gw-panel-actions { display:flex; margin-inline-start:auto }
+.gw-monitor .gw-panel-actions button { width:32px; padding:0 }
+.gw-monitor .gw-panel-actions button:hover { background:color-mix(in srgb,currentColor 5%,transparent); color:inherit; border-radius:8px }
+.gw-monitor .gw-grid { grid-template-columns:minmax(0,1fr); gap:10px }
+.gw-monitor .gw-grid article { padding:6px 12px 0 }
+.gw-monitor .gw-overview section { margin:18px 0 }
+.gw-monitor h3 { font-size:14px; margin:0 0 8px }
+.gw-monitor .gw-overview article { padding:12px; border-radius:12px; margin:8px 0 }
+.gw-monitor .gw-overview :is(strong,article p,.gw-peek-summary) { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; margin:5px 0 }
+.gw-monitor .gw-peek-summary { color:var(--gw-muted); font-weight:400 }
+.gw-monitor button.gw-peek { display:block; width:100%; padding:0 0 8px; border:0; background:none; text-align:start; line-height:1.55; overflow-wrap:anywhere }
+.gw-monitor button.gw-peek:enabled:hover { text-decoration:none }
+.gw-monitor button.gw-peek:hover .gw-more { color:var(--gw-accent) }
+.gw-monitor .gw-overview .gw-link { font-size:13px; padding:4px 0; min-height:30px }
 dialog.gw-drawer { inset:0 0 0 auto; margin:0; width:min(92vw,390px); height:100dvh; max-height:none; padding:0; border:none; background:transparent }
 dialog.gw-drawer::backdrop { background:#0005 }
 
