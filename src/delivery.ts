@@ -1,3 +1,4 @@
+import { stat } from 'node:fs/promises'
 import { imageBlocks, requireVision, type ImageRef } from './images.ts'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import { observe } from './observation.ts'
@@ -51,11 +52,13 @@ type Summary = {
 }
 
 // Completion means the target reported verifiable evidence, not that its tests were independently rerun.
+function boundedAnswer(reply: string) {
+  return reply.length <= 6000
+    ? reply
+    : reply.slice(0, 4500) + '\n…中间部分已省略，完整结果请查看原会话…\n' + reply.slice(-1500)
+}
 function reportedResult(reply: string, request: string): Result {
-  const answer =
-    reply.length <= 6000
-      ? reply
-      : reply.slice(0, 4500) + '\n…中间部分已省略，完整结果请查看原会话…\n' + reply.slice(-1500)
+  const answer = boundedAnswer(reply)
   if (/^(?:[>*#▸\s]*)(?:结论[：:]\s*)?部分完成/.test(reply)) return { status: 'partial', detail: answer }
   if (/^(?:我会|我将|我打算|计划先|接下来我会)/.test(reply))
     return { status: 'review', detail: '执行方描述了计划，请核对是否已交付。\n' + answer }
@@ -75,6 +78,40 @@ function reportedResult(reply: string, request: string): Result {
   if (reply && /[只仅]需?回复|用.{1,6}句话回复/.test(request))
     return { status: 'review', detail: '已收到文字回复，请核对内容。\n' + answer }
   return { status: 'review', detail: '请核对结果依据。' + answer }
+}
+
+export async function directoryState(path: string) {
+  try {
+    return (await stat(path)).isDirectory() ? 'available' : 'not_directory'
+  } catch (error) {
+    switch ((error as NodeJS.ErrnoException).code) {
+      case 'ENOENT':
+        return 'missing'
+      case 'ENOTDIR':
+        return 'not_directory'
+      case 'EACCES':
+      case 'EPERM':
+      case 'ELOOP':
+        return 'inaccessible'
+      default:
+        throw error
+    }
+  }
+}
+
+async function requireDirectory(path: string, original?: string) {
+  const status = await directoryState(path)
+  if (status === 'available') return
+  // DSH can restore the original directory if a temporary checkout disappeared.
+  if (
+    status === 'missing' &&
+    original &&
+    original !== path &&
+    (await directoryState(original)) === 'available'
+  )
+    return
+  const reason = { missing: '不存在', not_directory: '已被文件占用', inaccessible: '不可访问' }[status]
+  throw Error('目标工作目录' + reason + '，未发送。请核对目录，勿自动改路径或创建链接。')
 }
 
 export class Delivery {
@@ -123,6 +160,7 @@ export class Delivery {
   }
 
   async createSession(workspaceId: string, agentPreset: string | undefined, title: string): Promise<string> {
+    await requireDirectory(this.workspacePath(workspaceId))
     const session = await this.ctx.sessionController.create({ workspaceId, agentPreset })
     if (
       !this.contains(workspaceId, session.sessionId) ||
@@ -397,6 +435,10 @@ export class Delivery {
         throw Error('目标会话忙，请稍后重新确认交办')
       }
     }
+    checkReady()
+    const session = found.agent.session
+    const wd = this.ctx.workingDirectory
+    if (!wd.host(session)) await requireDirectory(wd.get(session), session.header.cwd ?? wd.defaultDirectory)
     if (request.images?.length) await requireVision(this.ctx.llm, found.agent)
     checkReady()
     const input = createUserMessage({
@@ -673,6 +715,7 @@ export class Delivery {
           if (conflict && !mixed && reason === 'completed' && readProgress) {
             const result = reportedResult(reply, '')
             if (result.status === 'partial') return result
+            if (reply) conflict += '\n执行方答复（尚未验收）\n' + boundedAnswer(reply)
           }
           if (conflict)
             return {

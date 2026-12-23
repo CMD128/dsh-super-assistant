@@ -74,7 +74,7 @@ export function apply(ctx: any) {
   }
   register(
     'assistant_directory',
-    '列出可见工作区、会话及新项目预设。path 是允许阅读的工作区登记路径，尚未核实是否存在。deliver 为 true 才能起草交办。',
+    '列出可见工作区、会话及新项目预设。path 是允许阅读的工作区登记路径，pathStatus 表示登记目录是否存在。会话可能已切换目录。deliver 为 true 才能起草交办。',
     {},
     (_a, _caller, turn) => {
       turn.targets ??= []

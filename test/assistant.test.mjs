@@ -2757,3 +2757,17 @@ test('旧回执在重新核对时已证实启动失败，更新原任务并允�
   await assert.rejects(app.propose('main', a, turn), /重复提交/)
   assert.deepEqual(sent, ['a', 'a'])
 })
+
+test('点名补充的否定限制原样进入目标，撤销发送的否定句不操作', async () => {
+  const { say, query, actions } = await controlFixture()
+  for (const text of [
+    '先别给私聊补充要求：不要重启',
+    '能不能给私聊补充要求：不要重启？',
+    '给私聊补充要求：不要重启，先汇报',
+  ]) {
+    await say(text)
+    await query('session_status', { sessionId: 'b' })
+    await query('session_control', { sessionId: 'b', action: 'append' })
+  }
+  assert.deepEqual(actions, [['append', 'b']])
+})

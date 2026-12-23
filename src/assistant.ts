@@ -37,7 +37,7 @@ import {
   projectName,
   projectsSchema,
 } from './projects.ts'
-import type { Delivery } from './delivery.ts'
+import { directoryState, type Delivery } from './delivery.ts'
 import type { Memory, Note } from './memory.ts'
 
 const id = z.string().trim().min(1)
@@ -234,6 +234,15 @@ const supplemental = /补充|追加|再加|再让|再帮|顺便|我更希望|改
 const stopIntent = /暂停|停掉|停了|停下|停止|中断|打断|终止/
 const controlQuestion =
   /[?？]|吗[。！!]*$|能否|能不能|可不可以|是否|为什么|怎么|如何|如果|假如|比如|示例|先别|不要|别停|别暂停|不用|暂不|先不|只问|起草|草稿|不需要|不允许|不想|不必|不希望|不准|不得|不能|不暂停|别中断|别打断|别终止|不停止|不打断|不终止/
+// A restriction inside a literal supplement belongs to the recipient.
+function appendInstruction(text: string) {
+  return /^(.*?补充要求)[：:]\s*(.+)$/su.exec(text)
+}
+function unclearAppend(text: string) {
+  const literal = appendInstruction(text)
+  return controlQuestion.test(literal?.[1] ?? text) || /[?？]$/.test(text.trim())
+}
+
 const followUpCommand =
   /^(?:请)?(?:直接帮我问|直接问|直接发|直接发送|确认发送|确认交办|就按这个发|就这么发)[。！!]?$/u
 
@@ -572,18 +581,23 @@ export class Assistant {
     const all = cached ?? (await this.transport.list())
     const presets =
       includePresets && this.config().settings.projects?.read ? await this.transport.presets() : undefined
-    const grants = this.config().settings.workspaces
-    const allowed = (key: string) => grants.find((w) => w.id === key)
+    const { settings, revision } = this.config()
+    const allowed = (key: string) => settings.workspaces.find((w) => w.id === key)
+    const workspaces = await Promise.all(
+      all.workspaces
+        .filter((w) => allowed(w.id))
+        .map(async (w) => {
+          const grant = allowed(w.id)!
+          const row = { ...w, deliver: grant.deliver, read: grant.read === true }
+          if (!includePresets || !row.read) return row
+          const path = this.transport.workspacePath(w.id)
+          return { ...row, path, pathStatus: await directoryState(path) }
+        }),
+    )
+    if (this.config().revision !== revision) throw Error('授权已变化，请重新查询')
     return {
       ...(presets ? { projectPresets: presets } : {}),
-      workspaces: all.workspaces
-        .filter((w) => allowed(w.id))
-        .map((w) => ({
-          ...w,
-          deliver: allowed(w.id)!.deliver,
-          read: allowed(w.id)!.read === true,
-          ...(includePresets && allowed(w.id)!.read ? { path: this.transport.workspacePath(w.id) } : {}),
-        })),
+      workspaces,
       sessions: all.sessions.filter((s) => !s.assistant && allowed(s.workspaceId)),
     }
   }
@@ -1024,7 +1038,7 @@ export class Assistant {
     const intent = { stop: stopIntent, report: /汇报|报告进度|催一下/, append: supplemental }
     if (
       !intent[action].test(text) ||
-      controlQuestion.test(text) ||
+      (action === 'append' ? unclearAppend(text) : controlQuestion.test(text)) ||
       (action === 'stop' &&
         /定时任务|定时计划|暂停计划|暂停自动化|自动化计划|停止跟踪|结束跟踪|停用|不停/.test(text))
     )
@@ -1064,7 +1078,11 @@ export class Assistant {
     if (this.config().revision !== revision || turn.consumed) throw Error('本轮或授权已变化')
     turn.consumed = true
     const result = await this.control(
-      { ref: refs[0], action, body: action === 'append' ? text : undefined },
+      {
+        ref: refs[0],
+        action,
+        body: action === 'append' ? (appendInstruction(text)?.[2] ?? text) : undefined,
+      },
       callerId,
       undefined,
       action === 'append' ? selectImages(turn.images, imageNumbers) : undefined,
@@ -1751,7 +1769,7 @@ export class Assistant {
       (draft.kind === 'task' || draft.kind === 'message') &&
       draft.sessionId &&
       supplemental.test(turn.text) &&
-      !controlQuestion.test(turn.text) &&
+      !unclearAppend(turn.text) &&
       !draft.replaceId &&
       (draft.body.replace(/^补充要求[：:]\s*/, '') === turn.text.trim() || turn.text.includes(draft.body))
     ) {

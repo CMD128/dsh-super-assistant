@@ -21,6 +21,7 @@ export const inject = [
   'sessions',
   'storageDomain',
   'workspaceRegistry',
+  'workingDirectory',
   'sessionController',
   'agentPresets',
   'llm',

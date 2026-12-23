@@ -3,7 +3,12 @@ import test from 'node:test'
 import { Delivery } from '../src/delivery.ts'
 
 function host() {
-  const workspace = { id: 'alpha', title: '项目甲', sessionIds: ['s1', 's2', 'old', 'child'] }
+  const workspace = {
+    path: process.cwd(),
+    id: 'alpha',
+    title: '项目甲',
+    sessionIds: ['s1', 's2', 'old', 'child'],
+  }
   const registry = {
     list: () => [workspace],
     get: (id) => (id === workspace.id ? workspace : undefined),
@@ -29,6 +34,11 @@ function host() {
   const llm = {}
   const delivery = new Delivery({
     sessionController: controller,
+    workingDirectory: {
+      host: () => undefined,
+      get: (s) => s.cwd ?? s.header.cwd,
+      defaultDirectory: process.cwd(),
+    },
     workspaceRegistry: registry,
     agentPresets,
     llm,
@@ -52,7 +62,7 @@ function sender() {
   const ctx = host()
   const sent = []
   const agent = {
-    session: { preset: 'standard' },
+    session: { preset: 'standard', header: { cwd: process.cwd() } },
     status: 'idle',
     inbox: { nextTurn: [], nextStep: [] },
     followup: (message) => sent.push(message),
@@ -719,4 +729,49 @@ test('助理结束跟踪前检查目标运行状态、待输入和冷热队列�
   assert.equal(await idle(), false)
   inbox['next-step'] = []
   assert.equal(await idle(), true)
+})
+
+test('目标工作目录失效时在创建会话、登记任务和入队前拒绝，不影响目录已切换的会话', async () => {
+  const { delivery, agent, workspace, controller, sent } = sender()
+  workspace.path = process.cwd() + '/absent-' + crypto.randomUUID()
+  agent.session.header = { cwd: workspace.path }
+  let created = false
+  controller.create = async () => {
+    created = true
+    throw Error('错误建会话')
+  }
+  const attempt = {
+    ...request,
+    beforeSend: async () => {
+      throw Error('错误登记')
+    },
+  }
+  await assert.rejects(delivery.send(attempt), /工作目录不存在/)
+  await assert.rejects(delivery.send({ ...attempt, sessionId: '' }), /工作目录不存在/)
+  assert.equal(created, false)
+  assert.equal(sent.length, 0)
+  agent.session.cwd = process.cwd()
+  await delivery.send(request)
+  assert.equal(sent.length, 1)
+})
+
+test('不同文件读取出错后执行方仍有交付，回执保留错误与答复并限制目标归属', async () => {
+  const seq = [
+    start(1),
+    input('mine'),
+    { type: 'tool/result', data: { turn: 1, step: 1, message: { toolCallId: 'x', isError: true } } },
+  ]
+  const result = (read, mixed = false) =>
+    history([
+      ...seq,
+      ...(mixed ? [{ type: 'user/message', data: { id: 'other', source: { kind: 'user' } } }] : []),
+      answer(1, '结果为 84，已保存到 result.txt'),
+      end(1, 'completed'),
+    ]).inspect('s1', 'mine', read)
+  const out = await result(true)
+  assert.equal(out.status, 'review')
+  assert.match(out.detail, /工具调用失败/)
+  assert.match(out.detail, /结果为 84/)
+  assert.doesNotMatch((await result(false)).detail, /84/)
+  assert.doesNotMatch((await result(true, true)).detail, /84/)
 })
