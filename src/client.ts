@@ -9,6 +9,7 @@ type Settings = {
   briefing?: { mode: 'manual' | 'changes' | 'daily' | 'weekly'; time: string; day: number }
   groups?: { name: string; members: Member[] }[]
   reportMode?: 'active' | 'card' | 'board'
+  followUp?: { minutes: number; automatic: number; questions: number }
   reportDelay?: number
   autoSummary?: boolean
   parallelSessions?: boolean
@@ -19,7 +20,7 @@ type Settings = {
   projects?: { root: string; preset: string; read: boolean }
   main: string
   sources: Source[]
-  workspaces: { id: string; deliver: boolean; read?: boolean }[]
+  workspaces: { id: string; deliver: boolean; read?: boolean; continuous?: boolean }[]
 }
 const tabs = ['首页', '任务', '项目', '设置'] as const
 type Tab = (typeof tabs)[number]
@@ -85,6 +86,8 @@ type Snapshot = {
     noteId?: string
   }[]
   tasks: {
+    goal?: { deadline?: number }
+    follow?: { count: number }
     id: string
     workspaceId: string
     sessionId: string
@@ -887,9 +890,11 @@ function factory(require: (id: 'react') => typeof React) {
         }
       }
       function inspect(id: string) {
+        // Closing a native dialog hides its scroll box immediately.
+        const from = position()
         monitor?.close?.()
         if (id === monitor?.sessionId) return
-        visit(id, { ...position(), monitorSession: monitor?.sessionId })
+        visit(id, { ...from, monitorSession: monitor?.sessionId })
       }
       function viewTask(id?: string) {
         reveal.current = id
@@ -1226,6 +1231,15 @@ function factory(require: (id: 'react') => typeof React) {
                 showSession && ' / ' + (session?.title ?? '会话不可用'),
               ),
               !full && task.summary !== task.title && h('span', { className: 'gw-summary' }, task.summary),
+              task.goal &&
+                h(
+                  'span',
+                  { className: 'gw-place' },
+                  '原生 Goal',
+                  task.goal.deadline ? ' · 时限 ' + new Date(task.goal.deadline).toLocaleString() : '',
+                ),
+              !!task.follow?.count &&
+                h('span', { className: 'gw-place' }, '已补问 ' + task.follow.count + ' 次'),
               task.reportProgress &&
                 h(
                   'span',
@@ -1573,6 +1587,7 @@ function factory(require: (id: 'react') => typeof React) {
         const initial = oldProject ? { ...saved, projects: undefined } : saved
         const value = edit?.settings ?? (fresh ? recommended(initial) : initial)
         const groups = value.groups ?? []
+        const limits = value.followUp ?? { minutes: 60, automatic: 10, questions: 3 }
         const frequency = value.briefing ?? { mode: 'manual' as const, day: 1, time: '09:00' }
         const project = value.projects
         const change = (patch: Partial<Settings>) => {
@@ -1698,6 +1713,80 @@ function factory(require: (id: 'react') => typeof React) {
                   null,
                   '不同工作区可同时交办。开启后，同一目录下的会话也可能同时修改文件，请避免让它们改动同一文件。',
                 ),
+              ),
+              h(
+                'div',
+                { className: 'gw-block' },
+                h('h3', null, '跟进与原生目标'),
+                h(
+                  'p',
+                  null,
+                  '明确要求验证却缺少依据时，助理可向原会话补问。没有新进展就停止。自动追问和目标续行会消耗模型额度。逐项确认模式下不自动追问。',
+                ),
+                ...(
+                  [
+                    ['questions', '最多补问次数', [0, 1, 2, 3, 5, 10, 20]],
+                    ['automatic', '自动交办上限', [1, 3, 5, 10, 20, 50, 0]],
+                    ['minutes', '每项跟进时限', [5, 15, 30, 60, 120, 240, 480, 1440, 0]],
+                  ] as const
+                ).map(([key, label, options]) =>
+                  h(
+                    'label',
+                    { key },
+                    label,
+                    h(
+                      'select',
+                      {
+                        'aria-label': label,
+                        value: limits[key],
+                        onChange: (e: React.ChangeEvent<HTMLSelectElement>) =>
+                          change({ followUp: { ...limits, [key]: Number(e.target.value) } }),
+                      },
+                      ...Array.from(new Set<number>([...options, limits[key]])).map((n) =>
+                        h(
+                          'option',
+                          { key: n, value: n },
+                          n
+                            ? n + (key === 'minutes' ? ' 分钟' : ' 次')
+                            : key === 'questions'
+                              ? '关闭补问'
+                              : '不限',
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                h(
+                  'p',
+                  null,
+                  '首次交办不计数，补问同时占用两项次数。原生 Goal 轮次由 DSH 单独管理。时限从新交办或启动目标时计算，到期只暂停仍属本次的目标。',
+                ),
+                h('h4', null, '默认持续推进'),
+                h(
+                  'p',
+                  null,
+                  '勾选后，直接交给已有会话的普通文字任务默认使用原生 Goal。说「这次只做一次」可临时关闭。新会话、图片和单次消息仍按普通方式投递。',
+                ),
+                ...value.workspaces
+                  .filter((w) => w.read && w.deliver && grants.some((g) => g.id === w.id))
+                  .map((w) =>
+                    h(
+                      'label',
+                      { key: w.id },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: !!w.continuous,
+                        'aria-label': workspaceName(w.id) + '默认持续推进',
+                        onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                          change({
+                            workspaces: value.workspaces.map((x) =>
+                              x.id === w.id ? { ...x, continuous: e.target.checked } : x,
+                            ),
+                          }),
+                      }),
+                      workspaceName(w.id),
+                    ),
+                  ),
               ),
               h(
                 'div',

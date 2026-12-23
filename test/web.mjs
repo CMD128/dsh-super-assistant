@@ -81,7 +81,14 @@ async function rpc(method, request = {}) {
           type: 'client-request',
           rpcId: crypto.randomUUID(),
           method,
-          payload: { args: method === 'schedule/catalog' ? {} : { request } },
+          payload: {
+            args:
+              method === 'schedule/catalog'
+                ? {}
+                : method === 'commands/execute' || method.startsWith('goals/')
+                  ? request
+                  : { request },
+          },
         }),
       })
       return (await rep.json()).result
@@ -377,6 +384,7 @@ try {
       'assistant_create_project',
       'assistant_directory',
       'assistant_draft',
+      'assistant_goal',
       'assistant_project_overview',
       'assistant_read',
       'assistant_schedule',
@@ -406,7 +414,7 @@ try {
       ),
     '跨会话召回',
   )
-  console.log('PASS 标准模式完整工具集加 13 个助理工具，按本轮内容召回，新会话记得确认的事实')
+  console.log('PASS 标准模式完整工具集加 14 个助理工具，按本轮内容召回，新会话记得确认的事实')
   const memoryId = JSON.stringify(
     requests.find(
       (r) =>
@@ -710,12 +718,23 @@ try {
   await monitor.getByText('项目甲 · 工作区和会话').waitFor()
   await page.screenshot({ path: 'artifacts/监视-412.png' })
   console.log('PASS 手机冷启动直达原生聊天，按需打开抽屉，重载后保留合并关注')
-  await monitor.getByText('进入会话').first().click()
+  await page.setViewportSize({ width: 412, height: 320 })
+  const bottom = await monitor.evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+    return el.scrollTop
+  })
+  assert(bottom > 0)
+  await monitor.getByText('进入会话').last().click()
   await trigger.waitFor({ state: 'hidden' })
   await page.getByText('返回监视', { exact: true }).waitFor()
   await page.screenshot({ path: 'artifacts/返回监视-412.png' })
   await click('返回监视')
   await monitor.getByText('项目甲 · 工作区和会话').waitFor()
+  await until(
+    async () => Math.abs((await monitor.evaluate((el) => el.scrollTop)) - bottom) < 3,
+    '完整关注列表恢复底部位置',
+  )
+  console.log('PASS 手机从底部关注项返回，等待完整概览后恢复滚动位置')
   await monitor.getByRole('button', { name: '关闭', exact: true }).click()
   await page.setViewportSize({ width: 1200, height: 820 })
   await workbench()
@@ -1268,6 +1287,11 @@ try {
   await (
     await import('./scheduled-memory.mjs')
   ).scheduledMemory({ workspace, create, rpc, ask, model, snapshot, until, requests })
+  await (await import('./goal.mjs')).goal({ workspace, create, rpc, ask, model, snapshot, until, requests })
+  await (await import('./ownership.mjs')).ownership({ workspace, create, rpc, ask, model, snapshot, until })
+  await (
+    await import('./evidence.mjs')
+  ).evidence({ workspace, create, rpc, ask, model, snapshot, until, page })
   const { report } = await import('./report.mjs')
   await report({
     workspace,

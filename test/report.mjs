@@ -88,8 +88,37 @@ export async function report({
       ),
     'Main 主动回复',
   )
-  assert(requests.some((r) => JSON.stringify(r.messages.at(-1)).includes('自动汇报仅允许获准的只读查询')))
-  console.log('PASS 自动汇报中原生终端调用被拒绝，随后可正常答复')
+  const reportCall = requests.find(
+    (r) =>
+      r.tools?.some((t) => t.name === 'assistant_tasks') &&
+      !r.tools.some((t) => t.name === 'assistant_draft') &&
+      JSON.stringify(r.messages).includes('两份文件需要确认'),
+  )
+  assert.match(JSON.stringify(reportCall.messages), /本轮自动汇报/)
+  assert.deepEqual(reportCall.tools.map((t) => t.name).sort(), [
+    'assistant_directory',
+    'assistant_project_overview',
+    'assistant_read',
+    'assistant_search',
+    'assistant_session_read',
+    'assistant_session_search',
+    'assistant_session_status',
+    'assistant_tasks',
+  ])
+  console.log('PASS 自动汇报轮仅向模型声明 8 个只读查询工具，不再诱导文件和终端调用')
+  const next = requests.length
+  await ask(main, '查看助理原有工具是否恢复')
+  const resumed = await until(
+    () =>
+      requests
+        .slice(next)
+        .find((r) => r.tools && JSON.stringify(r.messages).includes('查看助理原有工具是否恢复')),
+    '普通工具恢复',
+  )
+  assert(
+    resumed.tools.some((t) => t.name === 'bash') && resumed.tools.some((t) => t.name === 'assistant_goal'),
+  )
+  await until(async () => !(await rpc('session/state', { sessionId: main })).running, '普通轮结束')
   assert.equal((await trace()).filter(incoming).length, 1)
   console.log('PASS 原生收件仅一次，未追加用户消息也能主动回答')
 

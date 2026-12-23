@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { Delivery } from '../src/delivery.ts'
 import { Assistant } from '../src/assistant.ts'
 
 const directory = {
@@ -2184,11 +2185,12 @@ test('汇报轮能只读查询，不能采纳执行方的再次交办、项目�
         schedule: { action: 'create' },
         session_control: { sessionId: 'a', action: 'stop' },
         task_manage: { taskId: ref.taskId, action: 'close' },
+        goal: { sessionId: 'a', action: 'resume' },
       }[name] ?? {},
       { agent },
     )
   assert((await call('tasks')).includes(ref.taskId))
-  for (const name of ['draft', 'create_project', 'schedule', 'session_control', 'task_manage'])
+  for (const name of ['draft', 'create_project', 'schedule', 'session_control', 'task_manage', 'goal'])
     await assert.rejects(call(name), /只读/)
   await app.save({ revision: 1, settings: { ...settings, workspaces: [] } })
   await assert.rejects(call('tasks'), /只读/)
@@ -3008,4 +3010,324 @@ test('用户仅修改 Markdown 标题也会使旧删除稿失效', async (t) => 
   writeFileSync(path, readFileSync(path, 'utf8').replace('# 星湾', '# 更名'))
   await assert.rejects(app.submit(draftId), /资料已变化/)
   assert.equal(app.read(n.id).title, '更名')
+})
+
+function goalFixture(options = {}) {
+  const { open, transport, rows } = setup({ ...settings, mode: 'unrestricted', ...options })
+  let goal
+  const changes = []
+  const agent = { status: 'idle', session: { id: 'a', header: {} }, inbox: { nextTurn: [], nextStep: [] } }
+  const goals = {
+    get: () => goal,
+    create: (_, spec) => {
+      changes.push('create')
+      return (goal = {
+        ...spec,
+        id: 'g',
+        revision: 1,
+        phase: 'active',
+        activation: 'armed',
+        roundsStarted: 0,
+        maxGoalRounds: 256,
+      })
+    },
+    edit: (_, ref, spec) => {
+      changes.push('edit')
+      return (goal = { ...goal, ...spec, revision: ref.revision + 1 })
+    },
+    pause: (_, ref) => {
+      changes.push('pause')
+      return (goal = { ...goal, phase: 'paused', activation: 'disarmed', revision: ref.revision + 1 })
+    },
+    resume: (_, ref) => {
+      changes.push('resume')
+      return (goal = { ...goal, phase: 'active', activation: 'armed', revision: ref.revision + 1 })
+    },
+  }
+  const api = new Delivery({
+    get: (n) => (n === 'goals' ? goals : undefined),
+    sessionController: { resolveAgent: async () => ({ agent }) },
+    agents: { get: () => agent },
+    agentPresets: { presetForSession: () => 'standard' },
+    workingDirectory: { host: () => true },
+  })
+  transport.goal = api.goal.bind(api)
+  const app = open()
+  const run = async (text, action, objective) => {
+    const turn = { text }
+    await app.goal('main', turn, { action: 'get', sessionId: 'a' })
+    return app.goal('main', turn, { action, sessionId: 'a', objective })
+  }
+  return { app, run, goals, changes, agent, rows, transport }
+}
+test('Goal 操作需要明确指令、管理授权、本轮读取与一致的版本', async () => {
+  const { app, run, goals, changes } = goalFixture()
+  const args = { action: 'create', sessionId: 'a', objective: '校对文档' }
+  const turn = { text: '创建目标 校对文档' }
+  await assert.rejects(app.goal('main', turn, args), /先.*查询/)
+  await assert.rejects(run('能否创建目标 校对文档？', 'create', '校对文档'), /明确/)
+  await assert.rejects(run('不要恢复目标', 'resume'), /明确/)
+  await app.goal('main', turn, { action: 'get', sessionId: 'a' })
+  goals.create(null, { objective: '用户目标' })
+  await assert.rejects(app.goal('main', turn, args), /变化/)
+  assert.deepEqual(changes, ['create'])
+  const reader = goalFixture({ workspaces: [{ id: 'w1', read: true, deliver: false }] })
+  await assert.rejects(reader.run('暂停目标', 'pause'), /管理/)
+  await assert.rejects(app.goal('main', { text: '看目标' }, { action: 'get', sessionId: 'b' }), /阅读/)
+  assert.deepEqual(reader.changes, [])
+})
+test('原生 Goal 能操作用户目标，暂停后编辑不恢复，进程重启不偷跑', async () => {
+  const { app, run, goals, changes } = goalFixture()
+  goals.create(null, { objective: '用户目标' })
+  assert.equal((await run('暂停目标', 'pause')).goal.phase, 'paused')
+  assert.equal((await run('修改目标 校对文档', 'edit', '校对文档')).goal.phase, 'paused')
+  const receipt = await run('恢复目标', 'resume')
+  assert.equal(receipt.goal.activation, 'armed')
+  assert.equal((await app.tasks())[0].status, 'running')
+  goals.get().activation = 'disarmed'
+  await app.supervise(false)
+  assert.match((await app.tasks())[0].detail, /未激活/)
+  assert.deepEqual(changes, ['create', 'pause', 'edit', 'resume'])
+})
+
+test('目标预算到限只暂停本次创建的版本，停一次且用户插入时仅解除续行', async () => {
+  for (const path of ['own', 'owner', 'changed', 'revoked', 'disabled']) {
+    const { app, goals, agent, rows, changes, run } = goalFixture(
+      path === 'disabled' ? { followUp: { automatic: 10, questions: 3, minutes: 0 } } : {},
+    )
+    const receipt = await run('创建目标：校对文档', 'create', '校对文档')
+    const row = rows.get(receipt.taskId)
+    if (path === 'disabled') assert.equal(row.goal.deadline, undefined)
+    else row.goal.deadline = Date.now() - 1
+    if (path === 'owner') {
+      agent.status = 'running'
+      agent.session.seq = 2
+      agent.session.readEvents = async () => [
+        { seq: 0, type: 'turn/start' },
+        { seq: 1, type: 'user/message', data: { source: { kind: 'user' } } },
+      ]
+      goals.disarm = () => {
+        changes.push('disarm')
+        goals.get().activation = 'disarmed'
+        return goals.get()
+      }
+    }
+    if (path === 'changed') goals.edit(null, goals.get(), { objective: '已被接管' })
+    if (path === 'revoked') await app.save({ settings: { ...settings, workspaces: [] }, revision: 1 })
+    await app.tasks()
+    assert.equal(changes.includes('pause'), false)
+    await Promise.all([app.supervise(false), app.supervise(false)])
+    await app.supervise(false)
+    assert.deepEqual(
+      changes,
+      [
+        'create',
+        ...(path === 'own' ? ['pause'] : path === 'owner' ? ['disarm'] : path === 'changed' ? ['edit'] : []),
+      ],
+      path,
+    )
+    if (['owner', 'own'].includes(path)) assert.match((await app.tasks())[0].detail, /时限/)
+  }
+})
+
+test('只向要求验证且缺依据的原会话补问，读取不发送，并发监督和重启不重发', async () => {
+  for (const limit of [0, 1, 3]) {
+    const { open, transport, rows } = setup({
+      ...settings,
+      mode: 'unrestricted',
+      followUp: { automatic: 1, minutes: 60, questions: limit },
+    })
+    const app = open()
+    const sent = []
+    transport.send = async (request) => {
+      const ref = { sessionId: 'a', messageId: 'm' + sent.length }
+      await request.beforeSend(ref)
+      request.onDispatch()
+      sent.push(request)
+      return ref
+    }
+    transport.inspect = async (_, messageId) => ({
+      status: 'review',
+      answered: true,
+      ended: true,
+      missingEvidence: true,
+      detail: '请核对结果依据。已完成' + messageId,
+    })
+    const { taskId } = await app.propose(
+      'main',
+      { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '运行测试并给出验证结果' },
+      { text: '请交办运行测试并给出验证结果' },
+    )
+    await app.tasks()
+    assert.equal(sent.length, 1)
+    await Promise.all([app.supervise(false), app.supervise(false)])
+    const fresh = open()
+    await fresh.supervise(false)
+    await fresh.supervise(false)
+    assert.equal(sent.length, limit ? 2 : 1)
+    if (limit) {
+      assert.equal(sent[1].afterMessageId, 'm0')
+      assert.match(sent[1].message, /不要重新执行/)
+      assert.equal(rows.get(taskId).follow.count, 1)
+      assert.match(rows.get(taskId).detail, /上限/)
+    }
+    assert.equal((await fresh.tasks()).length, 1)
+    assert.equal(rows.get(taskId).status, 'review')
+  }
+})
+test('补证遇到重复结果或插话就停止，保留原始回执，授权变化也不再发', async () => {
+  for (const reason of ['repeat', 'busy', 'revoked', 'timeout', 'optout']) {
+    const { open, rows, transport } = setup({ ...settings, mode: 'unrestricted' })
+    const app = open()
+    let count = 0
+    transport.send = async (request) => {
+      if (count && reason === 'busy') throw Error('有新输入')
+      const ref = { sessionId: 'a', messageId: 'm' + count }
+      await request.beforeSend(ref)
+      request.onDispatch()
+      count++
+      return ref
+    }
+    transport.inspect = async () => ({
+      status: 'review',
+      answered: true,
+      ended: true,
+      missingEvidence: true,
+      detail: '请核对结果依据。已完成，所有步骤均已执行',
+    })
+    const body = '运行测试并给出依据'
+    const { taskId } = await app.propose(
+      'main',
+      { kind: 'task', workspaceId: 'w1', sessionId: 'a', body },
+      { text: '交办' + body + (reason === 'optout' ? '，不要追问' : '') },
+    )
+    if (reason === 'revoked')
+      await app.save({
+        settings: { ...settings, workspaces: [{ id: 'w1', read: true, deliver: false }] },
+        revision: 1,
+      })
+    if (reason === 'timeout') rows.get(taskId).follow.deadline = Date.now() - 10
+    for (let i = 0; i < 4; i++) await app.supervise(false)
+    assert.equal(count, reason === 'repeat' ? 2 : 1, reason)
+    assert.equal(rows.get(taskId).status, 'review')
+    assert.match(rows.get(taskId).detail, /已完成/)
+    if (reason === 'repeat') assert.match(rows.get(taskId).detail, /进展/)
+  }
+})
+
+test('工作区可默认持续推进，单次交办优先，未开启不改变原行为', async () => {
+  for (const mode of ['default', 'once', 'normal']) {
+    const { app, changes, rows, transport } = goalFixture({
+      workspaces: [{ id: 'w1', read: true, deliver: true, continuous: mode !== 'normal' }],
+    })
+    const sent = []
+    transport.send = async (request) => {
+      const ref = { sessionId: 'a', messageId: 'direct' }
+      await request.beforeSend(ref)
+      request.onDispatch()
+      sent.push(request)
+      return ref
+    }
+    const body = '整理新文档'
+    const result = await app.propose(
+      'main',
+      { kind: 'task', workspaceId: 'w1', sessionId: 'a', body },
+      { text: '交办' + body + (mode === 'once' ? '，这次只做一次' : '') },
+    )
+    assert(result.executed)
+    assert.equal(!!rows.get(result.taskId).goal, mode === 'default')
+    assert.equal(changes.length, mode === 'default' ? 1 : 0)
+    assert.equal(sent.length, mode === 'default' ? 0 : 1)
+  }
+})
+
+test('查询曾创建的目标不会触发创建，否定和保留限制不可被目标正文截掉', async () => {
+  for (const [text, objective] of [
+    ['看看之前创建的目标 校样', '校样'],
+    ['请不要启动目标 校样', '校样'],
+    ['创建目标：校样，不要发布', '校样'],
+  ]) {
+    const { run, changes } = goalFixture()
+    await assert.rejects(run(text, 'create', objective), /明确|原话|限制/)
+    assert.deepEqual(changes, [])
+  }
+})
+test('撤销再授权后不向旧任务补发，恢复设置不产生模型调用', async () => {
+  const config = { ...settings, mode: 'unrestricted' }
+  const { transport, open } = setup(config)
+  const app = open()
+  let sent = 0
+  transport.send = async (request) => {
+    const ref = { sessionId: 'a', messageId: 'm' + sent++ }
+    await request.beforeSend(ref)
+    request.onDispatch()
+    return ref
+  }
+  transport.inspect = async () => ({
+    status: 'review',
+    answered: true,
+    ended: true,
+    missingEvidence: true,
+    detail: '已完成',
+  })
+  await app.propose(
+    'main',
+    { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '核对测试依据' },
+    { text: '请交办核对测试依据' },
+  )
+  await app.save({ revision: 1, settings: { ...config, workspaces: [] } })
+  await app.save({ revision: 2, settings: config })
+  await open().supervise(false)
+  assert.equal(sent, 1)
+})
+test('同工作区并发创建 Goal 与交办共用投递锁', async () => {
+  const { app, transport, run } = goalFixture()
+  const ready = Promise.withResolvers()
+  const done = Promise.withResolvers()
+  transport.send = async (request) => {
+    ready.resolve()
+    await done.promise
+    const ref = { sessionId: 'a', messageId: 'm' }
+    await request.beforeSend(ref)
+    request.onDispatch()
+    return ref
+  }
+  const first = app.propose(
+    'main',
+    { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查文档' },
+    { text: '交办检查文档' },
+  )
+  await ready.promise
+  try {
+    await assert.rejects(run('创建目标：检查文档', 'create', '检查文档'), /投递/)
+  } finally {
+    done.resolve()
+    await first
+  }
+})
+
+test('原生目标受阻、替换或完成均停止续催，保留原因及验收边界', async () => {
+  for (const state of ['blocked', 'swapped', 'complete']) {
+    const { app, run, changes, goals } = goalFixture()
+    await run('创建目标：检查文档', 'create', '检查文档')
+    const current = goals.get()
+    if (state === 'swapped') current.id = 'other'
+    else
+      Object.assign(current, {
+        phase: state,
+        revision: current.revision + 1,
+        activation: 'disarmed',
+        roundsStarted: 2,
+        blockedReason: state === 'blocked' ? { code: 'input', message: '等待用户补充文档' } : undefined,
+      })
+    await app.supervise(false)
+    const [result] = await app.tasks()
+    assert.equal(result.status, state === 'complete' ? 'completed' : 'review')
+    assert.match(
+      result.detail,
+      state === 'complete' ? /未独立验收/ : state === 'blocked' ? /等待用户补充文档/ : /替换/,
+    )
+    assert.equal(app.watching(), false)
+    assert.deepEqual(changes, ['create'])
+  }
 })

@@ -21,7 +21,9 @@ export async function model() {
     }
     const data = JSON.parse(Buffer.concat(body))
     requests.push(data)
-    const last = JSON.stringify(data.messages?.at(-1), (_key, value) =>
+    // DSH can append a separate tool_addition message when leaving a report turn.
+    const current = data.messages.slice(data.messages.findLastIndex((m) => m.role === 'assistant') + 1)
+    const last = JSON.stringify(current, (_key, value) =>
       typeof value === 'string' ? value.split('本会话最近交办的回执，仅作事实参考')[0] : value,
     )
     const trigger = data.tools?.some((t) => t.name === 'assistant_draft') && !last.includes('tool_result')
@@ -47,8 +49,10 @@ export async function model() {
       data.tools?.some((t) => t.name === 'assistant_schedule_memory')
     )
       command = { tool: 'assistant_schedule_memory', args: { query: '问候' } }
-    if (trigger && last.includes('本轮自动汇报') && last.includes('两份文件需要确认'))
-      command = { tool: 'bash', args: { command: 'pwd' } }
+    const reporting =
+      data.tools?.some((t) => t.name === 'assistant_tasks') &&
+      !data.tools.some((t) => t.name === 'assistant_draft') &&
+      JSON.stringify(data.messages).includes('两份文件需要确认')
     if (command?.then) model.followup = command.then
     else if (
       last.includes('tool_result') &&
@@ -58,34 +62,38 @@ export async function model() {
       command = model.followup
       model.followup = command.then
     }
-    if (last.includes('自动汇报仅允许获准的只读查询')) await model.answerHold
+    if (reporting) await model.answerHold
     const usage = { input_tokens: 10, output_tokens: 10 }
     const text =
-      last.includes('自动汇报仅允许获准的只读查询')
-        ? '比对结果已返回，请核对两份文件。'
-        : JSON.stringify(data.system ?? '').includes('生成私人助理交办汇报')
-          ? last.includes('新增分析覆盖')
-            ? '补充的两项分析已返回。'
-            : '未获得补充结果。'
-          : JSON.stringify(data.system ?? '').includes('生成私人助理任务简报')
-            ? last.includes('NAS')
-              ? '日报布局和 NAS 文件同步比对正在进行，暂时没有需要确认的事项。'
-              : '测试已完成，请核对结果。'
-            : !trigger && last.includes('我更希望重点分析文件大小')
-              ? '新增分析覆盖文件大小和修改时间。'
-              : writer && last.includes('Created file') && last.includes('雏鸟/README.md')
-                ? '依据：雏鸟/README.md'
-                : last.includes('检查文件同步状态')
-                  ? '文件比对结束，发现两份文件需要确认。'
-                  : last.includes('整理日报布局')
-                    ? '已整理日报布局。依据：8 项测试通过'
-                    : last.includes('补齐测试')
-                      ? '依据：12 项测试通过'
-                      : last.includes('请只回复首页原生消息已收到')
-                        ? '首页消息已收到。'
-                        : last.includes('请继续说明下一步安排')
-                          ? '下一步先核对项目进度。'
-                          : '收到'
+      !trigger && last.includes('只补充上一条交办')
+        ? '依据：7 项测试通过'
+        : !trigger && last.includes('核实校样并给出验证依据')
+          ? '校样已完成。'
+          : reporting
+            ? '比对结果已返回，请核对两份文件。'
+            : JSON.stringify(data.system ?? '').includes('生成私人助理交办汇报')
+              ? last.includes('新增分析覆盖')
+                ? '补充的两项分析已返回。'
+                : '未获得补充结果。'
+              : JSON.stringify(data.system ?? '').includes('生成私人助理任务简报')
+                ? last.includes('NAS')
+                  ? '日报布局和 NAS 文件同步比对正在进行，暂时没有需要确认的事项。'
+                  : '测试已完成，请核对结果。'
+                : !trigger && last.includes('我更希望重点分析文件大小')
+                  ? '新增分析覆盖文件大小和修改时间。'
+                  : writer && last.includes('Created file') && last.includes('雏鸟/README.md')
+                    ? '依据：雏鸟/README.md'
+                    : last.includes('检查文件同步状态')
+                      ? '文件比对结束，发现两份文件需要确认。'
+                      : last.includes('整理日报布局')
+                        ? '已整理日报布局。依据：8 项测试通过'
+                        : last.includes('补齐测试')
+                          ? '依据：12 项测试通过'
+                          : last.includes('请只回复首页原生消息已收到')
+                            ? '首页消息已收到。'
+                            : last.includes('请继续说明下一步安排')
+                              ? '下一步先核对项目进度。'
+                              : '收到'
     const message = {
       id: 'msg_' + randomUUID(),
       type: 'message',

@@ -1,3 +1,5 @@
+import { noFollow, followLimits, followState, startFollow, stopReason, evidenceQuestion } from './follow.ts'
+import { explicitGoal, goalRequest, goalTracking, goalProgress, type GoalRead } from './goals.ts'
 import { selectImages, type ImageRef } from './images.ts'
 import {
   reportMode,
@@ -55,6 +57,7 @@ const id = z.string().trim().min(1)
 const pinSchema = z.object({ workspaceId: id, sessionId: id.optional() })
 const settingsSchema = z.object({
   main: z.string(),
+  followUp: followLimits.optional(),
   briefing: cadence.optional(),
   groups: z.array(z.object({ name: id.max(60), members: z.array(pinSchema) })).optional(),
   reportMode: reportMode.optional(),
@@ -70,7 +73,9 @@ const settingsSchema = z.object({
   projects: projectsSchema.optional(),
   mode: z.enum(['confirm', 'assistant', 'unrestricted']).optional(),
   sources: z.array(z.object({ id, path: id, writable: z.boolean() })),
-  workspaces: z.array(z.object({ id, deliver: z.boolean(), read: z.boolean().optional() })),
+  workspaces: z.array(
+    z.object({ id, deliver: z.boolean(), read: z.boolean().optional(), continuous: z.boolean().optional() }),
+  ),
 })
 const revision = z.number().int().nonnegative()
 const dimensions = z.object({ width: z.number().int().positive(), height: z.number().int().positive() })
@@ -99,6 +104,7 @@ export const recordSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('deliveryDraft'),
     draft: deliveryProposal.extend({
+      noFollow: z.literal(true).optional(),
       images: z.array(imageSchema).optional(),
       id,
       callerId: id,
@@ -127,6 +133,8 @@ export const recordSchema = z.discriminatedUnion('kind', [
     workspaceId: id,
     sessionId: z.string(),
     messageId: z.string(),
+    goal: goalTracking.optional(),
+    follow: followState.optional(),
     title: id,
     status: id,
     detail: z.string(),
@@ -154,7 +162,11 @@ export const recordSchema = z.discriminatedUnion('kind', [
 ])
 type Row = z.infer<typeof recordSchema>
 type Task = Extract<Row, { kind: 'task' }>
-type Observed = Task & { syncError?: string; live?: Awaited<ReturnType<Assistant['observation']>> }
+type Observed = Task & {
+  evidence?: string
+  syncError?: string
+  live?: Awaited<ReturnType<Assistant['observation']>>
+}
 type Store = {
   delete(key: string): Promise<boolean>
   get(key: string): Row | undefined
@@ -164,6 +176,7 @@ type Store = {
 type Transport = Partial<Pick<Delivery, 'scheduler'>> &
   Pick<
     Delivery,
+    | 'goal'
     | 'afterStop'
     | 'live'
     | 'control'
@@ -221,6 +234,7 @@ type Draft = (
   target: string
   body: string
   images?: ImageRef[]
+  noFollow?: true
   reportMode?: Task['reportMode']
   edit?: PlanEdit
   previousTitle?: string
@@ -239,6 +253,7 @@ type DeliverySlot = {
   blockedBy?: string
 }
 export type OwnerTurn = {
+  goals?: Map<string, GoalRead>
   images?: ImageRef[]
   targets?: Target[]
   taskId?: string
@@ -526,18 +541,19 @@ export class Assistant {
       await this.store.put('config', { kind: 'config', settings, revision: expected + 1, pins })
       // Re-granting access must not replay results queued under a revoked grant.
       for (const [, task] of this.store.entries()) {
-        if (
-          task.kind !== 'task' ||
-          !(task.wake || task.chatPending || task.aiPending) ||
-          this.canAccess(task, true)
-        )
-          continue
-        await this.changeTask(task.id, (row) => ({
-          ...row,
-          chatPending: false,
-          aiPending: false,
-          wake: undefined,
-        }))
+        if (task.kind !== 'task') continue
+        const clearReports = (task.wake || task.chatPending || task.aiPending) && !this.canAccess(task, true)
+        const stopFollow =
+          task.follow &&
+          !task.ended &&
+          !finished(task.status) &&
+          (!this.canFollow(task) || settings.followUp?.questions === 0)
+        if (clearReports || stopFollow)
+          await this.changeTask(task.id, (row) => ({
+            ...row,
+            ...(clearReports && { chatPending: false, aiPending: false, wake: undefined }),
+            ...(stopFollow && row.follow && { follow: { ...row.follow, stopped: '跟进权限或设置已关闭' } }),
+          }))
       }
       this.attempted = ''
       if (!this.cachedBrief() && this.store.get('briefing')) await this.store.delete('briefing')
@@ -689,7 +705,12 @@ export class Assistant {
         .filter((w) => allowed(w.id))
         .map(async (w) => {
           const grant = allowed(w.id)!
-          const row = { ...w, deliver: grant.deliver, read: grant.read === true }
+          const row = {
+            ...w,
+            deliver: grant.deliver,
+            read: grant.read === true,
+            ...(grant.continuous && grant.read && grant.deliver ? { continuous: true } : {}),
+          }
           if (!includePresets || !row.read) return row
           const path = this.transport.workspacePath(w.id)
           return { ...row, path, pathStatus: await directoryState(path) }
@@ -724,6 +745,108 @@ export class Assistant {
       if (!this.transport.contains(row.workspaceId, row.id)) throw Error('会话已移出或归档，请重新查询')
     }
     return { rows, workspaces, check, verify }
+  }
+
+  async goal(callerId: string, turn: OwnerTurn, input: unknown, fromTask = false) {
+    const request = goalRequest.parse(input)
+    const { sessionId, action, objective } = request
+    const { rows, workspaces, verify } = await this.scope()
+    const row = rows.find((s) => s.id === sessionId)
+    if (!row?.read || sessionId === callerId) throw Error('请先确认目标普通会话和阅读授权')
+    const { revision, settings } = this.config()
+    const check = () => verify(row)
+    if (action === 'get') {
+      const goal = await this.transport.goal(request, check)
+      check()
+      ;(turn.goals ??= new Map()).set(sessionId, { configRevision: revision, goal })
+      return { goal }
+    }
+    if (!workspaces.find((w) => w.id === row.workspaceId)?.deliver) throw Error('更改目标需要允许管理')
+    const seen = turn.goals?.get(sessionId)
+    if (!seen || seen.configRevision !== revision) throw Error('请先在本轮查询目标，核对版本和授权')
+    if (turn.consumed && !fromTask) throw Error('本轮已处理，请勿重复操作')
+    if (
+      fromTask
+        ? !workspaces.find((w) => w.id === row.workspaceId)?.continuous
+        : !explicitGoal(turn.text, action) ||
+          controlQuestion.test(turn.text.split(/[：:「“"]/u)[0]) ||
+          /[?？]$/.test(turn.text.trim())
+    )
+      throw Error('请明确要求操作原生目标，咨询或否定不执行')
+    if (!settings.mode || settings.mode === 'confirm') throw Error('确认模式请在目标会话中使用 /goal 操作')
+    if (
+      (action === 'create' || action === 'edit') &&
+      (!objective ||
+        !turn.text.includes(objective) ||
+        /不要|不得|禁止|不能|仅限|不允许|先别|只读/.test(turn.text.replace(objective, '')))
+    )
+      throw Error('目标内容必须来自本轮用户原话')
+    if (
+      objective &&
+      ((settings.mode === 'assistant' && sensitive.test(objective)) ||
+        (turn.text.includes('只读') && !objective.includes('只读')))
+    )
+      throw Error('请在原生目标中完整核对限制和敏感操作')
+    if (action === 'create' && seen.goal && seen.goal.phase !== 'complete')
+      throw Error('当前目标尚未结束，不可覆盖')
+    const lock = JSON.stringify([row.workspaceId, settings.parallelSessions ? sessionId : ''])
+    if (this.dispatching.has(lock)) throw Error('该工作区正在投递，未更改原生目标')
+    this.dispatching.add(lock)
+    try {
+      if (action === 'create' || action === 'resume') {
+        const overlaps = (target: string) => !settings.parallelSessions || target === sessionId
+        if (
+          rows.some((s) => s.workspaceId === row.workspaceId && s.busy && overlaps(s.id)) ||
+          (await this.tasks()).some(
+            (t) =>
+              t.workspaceId === row.workspaceId && overlaps(t.sessionId) && !t.ended && !finished(t.status),
+          )
+        )
+          throw Error('目标范围内仍有执行中或送达待核对的任务，未启动原生目标')
+        check()
+        if (turn.consumed && !fromTask) throw Error('本轮已处理，请勿重复操作')
+      }
+      turn.consumed = true
+      const goal = await this.transport.goal(request, check, seen.goal)
+      if (!goal) throw Error('原生目标操作后缺少回执，请先核对会话')
+      if (goal.phase !== 'active' || goal.activation !== 'armed') return { executed: true, goal }
+      const prior = Array.from(this.store.entries())
+        .map(([, t]) => t)
+        .find(
+          (t): t is Task =>
+            t.kind === 'task' &&
+            t.sessionId === sessionId &&
+            t.goal?.id === goal.id &&
+            !t.ended &&
+            !finished(t.status),
+        )
+      const key = prior?.id ?? randomUUID()
+      const now = Date.now()
+      const minutes = settings.followUp?.minutes ?? 60
+      const deadline =
+        action === 'edit' && prior?.goal ? prior.goal.deadline : minutes ? now + minutes * 60000 : undefined
+      const tracked = { id: goal.id, revision: goal.revision, deadline }
+      try {
+        await this.store.put(key, {
+          kind: 'task',
+          id: key,
+          callerId,
+          workspaceId: row.workspaceId,
+          sessionId,
+          messageId: '',
+          title: goal.objective.slice(0, 100),
+          goal: tracked,
+          updatedAt: now,
+          reportMode: preference(turn.text) ?? settings.reportMode ?? 'active',
+          ...goalProgress(tracked, goal),
+        })
+      } catch (cause) {
+        throw Error('原生目标已更改，但登记跟踪失败。请直接查看目标会话，不要重发。', { cause })
+      }
+      return { executed: true, goal, taskId: key, deadline }
+    } finally {
+      this.dispatching.delete(lock)
+    }
   }
 
   async command(callerId: string, turn: OwnerTurn, previous?: OwnerTurn, signal?: AbortSignal) {
@@ -1024,8 +1147,145 @@ export class Assistant {
     }
     await this.superviseTasks()
   }
+  private expiring = new Set<string>()
+  private async expireGoals() {
+    for (const [, t] of this.store.entries()) {
+      if (
+        t.kind !== 'task' ||
+        !t.goal?.deadline ||
+        t.goal.deadline > Date.now() ||
+        t.goal.budgetPaused ||
+        finished(t.status) ||
+        t.ended ||
+        this.expiring.has(t.id)
+      )
+        continue
+      const tracked = t.goal
+      const permitted = () =>
+        this.canAccess(t, true) &&
+        this.config().settings.workspaces.some((w) => w.id === t.workspaceId && w.deliver)
+      if (!permitted()) continue
+      this.expiring.add(t.id)
+      try {
+        const result = await this.transport.goal(
+          { sessionId: t.sessionId, action: 'pause' },
+          () => {
+            if (!permitted()) throw Error('目标权限已变更')
+          },
+          {
+            id: tracked.id,
+            revision: tracked.revision,
+            activation: 'armed',
+          },
+          true,
+        )
+        if (result)
+          await this.changeTask(t.id, (current) =>
+            current.goal?.revision === tracked.revision
+              ? { ...current, goal: { ...tracked, budgetPaused: true } }
+              : current,
+          )
+      } catch (error) {
+        console.warn('未能处理到期目标', t.id, error)
+      } finally {
+        this.expiring.delete(t.id)
+      }
+    }
+  }
+  private async requestEvidence(task: Observed) {
+    const { id, workspaceId, sessionId, messageId, callerId, follow, evidence } = task
+    if (!follow || !evidence || this.submitting.has(id)) return
+    const { settings, revision } = this.config()
+    const lock = JSON.stringify([workspaceId, settings.parallelSessions ? sessionId : ''])
+    if (this.dispatching.has(lock)) return
+    this.dispatching.add(lock)
+    this.submitting.add(id)
+    let dispatched = false
+    let reserved: string | undefined
+    const check = () => {
+      if (
+        this.config().revision !== revision ||
+        !this.canFollow(task) ||
+        stopReason(follow, evidence, settings.followUp)
+      )
+        throw Error('补证条件已变化')
+    }
+    try {
+      check()
+      const current = this.store.get(id)
+      if (
+        current?.kind !== 'task' ||
+        current.messageId !== messageId ||
+        current.ended ||
+        current.follow?.stopped ||
+        finished(current.status)
+      )
+        return
+      await this.transport.send({
+        workspaceId,
+        sessionId,
+        callerId,
+        title: task.title,
+        message: evidenceQuestion,
+        afterMessageId: messageId,
+        beforeSend: async (ref) => {
+          check()
+          await this.changeTask(id, (row) => {
+            if (row.messageId !== messageId || row.ended || finished(row.status))
+              throw Error('任务状态已变化')
+            reserved = ref.messageId
+            return {
+              ...row,
+              messageId: ref.messageId,
+              status: 'pending',
+              detail: '正在补问已有验证依据',
+              updatedAt: Date.now(),
+              follow: { ...follow, count: follow.count + 1, previous: evidence },
+            }
+          })
+        },
+        onDispatch: () => {
+          check()
+          dispatched = true
+        },
+      })
+    } catch (error) {
+      // An ambiguous enqueue stays attached to its new message ID. Never try that delivery twice.
+      if (dispatched) throw error
+      await this.changeTask(id, (row) =>
+        row.messageId !== (reserved ?? messageId)
+          ? row
+          : {
+              ...row,
+              messageId,
+              follow: {
+                ...follow,
+                stopped: '未继续补证。' + (error instanceof Error ? error.message : String(error)),
+              },
+            },
+      )
+    } finally {
+      this.submitting.delete(id)
+      this.dispatching.delete(lock)
+    }
+  }
+
+  private canFollow(row: Task) {
+    const { settings } = this.config()
+    return (
+      !!settings.mode &&
+      settings.mode !== 'confirm' &&
+      this.canAccess(row, true) &&
+      settings.workspaces.some((w) => w.id === row.workspaceId && w.deliver)
+    )
+  }
+
   private async superviseTasks() {
-    const tasks = await this.tasks()
+    await this.expireGoals()
+    let tasks = await this.tasks()
+    const missing = tasks.filter((t) => t.evidence)
+    for (const task of missing) await this.requestEvidence(task)
+    if (missing.length) tasks = await this.tasks()
     for (const { id, live, status } of tasks) {
       const guard = this.guards.get(id)
       if (!guard) continue
@@ -1363,6 +1623,7 @@ export class Assistant {
           body: draft.body,
           images: draft.images,
           reportMode: draft.reportMode,
+          noFollow: draft.noFollow,
           brief: draft.brief,
           title: draft.body.slice(0, 64),
         }
@@ -1757,7 +2018,10 @@ export class Assistant {
       callerId,
       revision: config.revision,
       ...((request.kind === 'task' || request.kind === 'project') && turn
-        ? { reportMode: preference(turn.text) }
+        ? {
+            reportMode: preference(turn.text),
+            ...(noFollow.test(turn.text) ? { noFollow: true as const } : {}),
+          }
         : {}),
     }
     if (request.kind === 'schedule') {
@@ -2041,6 +2305,40 @@ export class Assistant {
       }
       let ref
       if (draft.kind === 'task' || draft.kind === 'message') {
+        if (
+          draft.kind === 'task' &&
+          draft.sessionId &&
+          !draft.images?.length &&
+          !replacedId &&
+          config.settings.workspaces.some(
+            (w) => w.id === draft.workspaceId && w.read && w.deliver && w.continuous,
+          ) &&
+          !/(?:只|仅)(?:执行|交办|做|发|运行)?一次|单次|(?:不|别|关闭|取消)(?:要|用|开)?(?:持续|自动|跟进|追问|目标|goal)|[只仅]需?回复/i.test(
+            raw,
+          ) &&
+          !shortReply.test(draft.body)
+        ) {
+          const sessionId = draft.sessionId
+          await this.goal(callerId, turn, { sessionId, action: 'get' })
+          if (this.config().revision !== draft.revision) throw Error('权限已变化，未启动目标')
+          const receipt = await this.goal(
+            callerId,
+            turn,
+            { sessionId, action: 'create', objective: draft.body },
+            true,
+          )
+          if ('taskId' in receipt) {
+            if (slot) slot.taskId = receipt.taskId
+            else turn.taskId = receipt.taskId
+          }
+          return {
+            ...receipt,
+            target: draft.target,
+            item,
+            state: 'tracking',
+            notice: '已创建原生目标并跟踪，未重复交办。',
+          }
+        }
         // Accepting an existing draft keeps it available until the send is registered.
         if (replacedId) draft.id = replacedId
         ref = await this.dispatch(draft, { automatic: !replacedId, slot })
@@ -2191,6 +2489,7 @@ export class Assistant {
                 ? '附件任务'
                 : draft.title,
           previousTaskId,
+          follow: draft.noFollow ? undefined : startFollow(body, this.config().settings),
           brief: draft.brief?.trim().slice(0, 120),
           reportMode: mode,
           aiPending: mode === 'card' && this.config().settings.autoSummary === true,
@@ -2325,6 +2624,14 @@ export class Assistant {
     for (const [, row] of this.store.entries()) {
       if (
         row.kind === 'task' &&
+        row.goal?.deadline &&
+        row.goal.deadline > now &&
+        !row.ended &&
+        !finished(row.status)
+      )
+        due = Math.min(due, row.goal.deadline)
+      if (
+        row.kind === 'task' &&
         row.chatPending &&
         row.reportAt &&
         row.reportAt > now &&
@@ -2354,20 +2661,40 @@ export class Assistant {
   }
   private checking = new Map<string, Promise<Observed>>()
   private async reconcile(row: Task, revision: number): Promise<Observed> {
-    if (finished(row.status) || row.ended) return row
+    if (finished(row.status) || row.ended || this.expiring.has(row.id)) return row
     const readProgress = this.config().settings.workspaces.some((w) => w.id === row.workspaceId && w.read)
     let result
     try {
-      result = await this.transport.inspect(row.sessionId, row.messageId, readProgress)
+      if (row.goal) {
+        if (!readProgress) return row
+        const current = await this.transport.goal({ sessionId: row.sessionId, action: 'get' }, () => {
+          if (!this.canAccess(row, true)) throw Error('目标授权已变化')
+        })
+        result = {
+          missingEvidence: undefined,
+          progress: undefined,
+          answered: undefined,
+          ended: undefined,
+          ...goalProgress(row.goal, current),
+        }
+      } else result = await this.transport.inspect(row.sessionId, row.messageId, readProgress)
     } catch {
       return { ...row, syncError: '无法读取目标会话，显示上次状态。请稍后刷新。' }
     }
-    const { progress, ...update } = result
+    const { progress, missingEvidence, ...update } = result
     if (this.config().revision !== revision || !this.transport.contains(row.workspaceId, row.sessionId))
       return row
-    const live = ['running', 'blocked'].includes(update.status)
-      ? await this.observation(row.sessionId, row.workspaceId, row.messageId)
-      : undefined
+    if (row.follow && missingEvidence && update.answered && update.ended && this.canFollow(row)) {
+      const reason = stopReason(row.follow, update.detail, this.config().settings.followUp)
+      if (!reason) return { ...row, evidence: update.detail, detail: '执行方未附验证依据，等待补问' }
+      update.detail += '\n' + reason
+    }
+    if (row.follow?.previous && (update.ended || finished(update.status)))
+      update.detail += '\n此前的答复\n' + row.follow.previous
+    const live =
+      !row.goal && ['running', 'blocked'].includes(update.status)
+        ? await this.observation(row.sessionId, row.workspaceId, row.messageId)
+        : undefined
     if (live) {
       const guard = this.guards.get(row.id)
       live.auto = !!guard?.auto
@@ -2386,6 +2713,10 @@ export class Assistant {
       task = await this.changeTask(row.id, (current) => {
         if (
           finished(current.status) ||
+          current.messageId !== row.messageId ||
+          current.goal?.revision !== row.goal?.revision ||
+          this.expiring.has(row.id) ||
+          current.goal?.budgetPaused !== row.goal?.budgetPaused ||
           this.config().revision !== revision ||
           !this.transport.contains(row.workspaceId, row.sessionId)
         )

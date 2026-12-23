@@ -23,6 +23,31 @@ export function apply(ctx: any) {
     'assistant_read',
     'assistant_project_overview',
   ])
+  // Apply the host mask before declarations are captured, and keep the execution guard below.
+  const masks = new WeakMap<object, { turn: number; release: () => void }>()
+  function unmask(agent: object) {
+    masks.get(agent)?.release()
+    masks.delete(agent)
+  }
+  ctx.on('agent/inbox/claimed', ({ agent, message, turn }: any) => {
+    const prior = masks.get(agent)
+    if (prior?.turn === turn) return
+    unmask(agent)
+    if (
+      message.source.kind !== 'agent-message' ||
+      message.source.principal ||
+      ctx.agentPresets.presetForSession(agent.session) !== 'gw-assistant'
+    )
+      return
+    const deny = agent.ctx.tools
+      .getAll(agent)
+      .map((t: any) => t.name)
+      .filter((name: string) => !readable.has(name) && name !== 'run_code')
+    masks.set(agent, { turn, release: agent.ctx.tools.restrict({ deny }) })
+  })
+  ctx.on('agent/status', ({ agent, status }: any) => {
+    if (status === 'idle') unmask(agent)
+  })
   // A relay can wake the assistant to report, never to run a native tool.
   ctx.tools.guard(({ agent, name }: any) => {
     if (reporting.has(agent) && !readable.has(name)) return '自动汇报仅允许获准的只读查询'
@@ -72,6 +97,16 @@ export function apply(ctx: any) {
       }),
     )
   }
+  register(
+    'assistant_goal',
+    '管理获准普通会话的 DSH 原生目标。先 get 核对状态与授权。仅用户本轮明确指令可变更，不发送普通交办。',
+    {
+      sessionId: '普通会话 ID',
+      action: 'get、create、edit、pause 或 resume',
+      'objective?': '创建或修改时逐字保留用户给出的完整目标和限制。',
+    },
+    (args, caller, turn) => app.goal(caller, turn, args),
+  )
   register(
     'assistant_directory',
     '列出可见工作区、会话及新项目预设。path 是允许阅读的工作区登记路径，pathStatus 表示登记目录是否存在。会话可能已切换目录。deliver 为 true 才能起草交办。',

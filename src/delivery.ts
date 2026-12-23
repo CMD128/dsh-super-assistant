@@ -1,3 +1,5 @@
+import type { GoalService, GoalView } from '@deepseek-ai/dsh-goal'
+import type { GoalRequest } from './goals.ts'
 import { stat } from 'node:fs/promises'
 import { imageBlocks, requireVision, type ImageRef } from './images.ts'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
@@ -27,6 +29,7 @@ export function isTurnInput(data: {
 type Result = {
   status: 'delivered' | 'running' | 'blocked' | 'failed' | 'cancelled' | 'review' | 'partial' | 'completed'
   detail: string
+  missingEvidence?: true
   progress?: string
   answered?: true
   ended?: true
@@ -38,6 +41,7 @@ type Request = {
   sessionId: string
   title: string
   message: string
+  afterMessageId?: string
   images?: ImageRef[]
   onDispatch?: () => void
   beforeSend?: (ref: Reference) => Promise<void>
@@ -77,7 +81,16 @@ function reportedResult(reply: string, request: string): Result {
   }
   if (reply && /[只仅]需?回复|用.{1,6}句话回复/.test(request))
     return { status: 'review', detail: '已收到文字回复，请核对内容。\n' + answer }
-  return { status: 'review', detail: '请核对结果依据。' + answer }
+  const missing =
+    !negative.test(verdict) &&
+    !partial &&
+    /(?:已完成|已交付|已验证|测试通过|验证通过|全部通过|已执行完)/.test(text) &&
+    !/[?？]|等待|请求|需要你|阻塞|报错|故障|额度|权限|重复|无法|暂停|未提供|没有依据/.test(text)
+  return {
+    status: 'review',
+    detail: '请核对结果依据。' + answer,
+    ...(missing ? { missingEvidence: true as const } : {}),
+  }
 }
 
 export async function directoryState(path: string) {
@@ -212,7 +225,70 @@ export class Delivery {
 
   private inserts = new WeakMap<object, Set<string>>()
   private stopping = new WeakMap<object, number>()
-  private async openTurn(sessionId: string) {
+  async goal(
+    request: GoalRequest,
+    verify: () => void,
+    expected?: { id: string; revision: number; activation: GoalView['activation'] } | null,
+    expiration = false,
+  ): Promise<GoalView | null> {
+    const { sessionId, action, objective } = request
+    const goals: GoalService = this.ctx.get('goals')
+    if (!goals) throw Error('DSH 未启用原生目标服务')
+    const found = await this.ctx.sessionController.resolveAgent(sessionId)
+    if ('error' in found) throw found.error
+    const { agent } = found
+    const { session } = agent
+    if (
+      session.header.origin === 'subagent' ||
+      this.ctx.agentPresets.presetForSession(session) === 'gw-assistant'
+    )
+      throw Error('仅允许普通会话的原生目标')
+    if (action === 'create' || action === 'resume') {
+      const wd = this.ctx.workingDirectory
+      if (!wd.host(session))
+        await requireDirectory(wd.get(session), session.header.cwd ?? wd.defaultDirectory)
+    }
+    // Host pause aborts the whole live turn. Never cancel a competing user prompt.
+    const running =
+      agent.status === 'running' && action === 'pause' ? await this.openTurn(sessionId, true) : undefined
+    verify()
+    const current = goals.get(agent) ?? null
+    if (action === 'get') return current
+    if (
+      expected === undefined ||
+      current?.id !== expected?.id ||
+      current?.revision !== expected?.revision ||
+      current?.activation !== expected?.activation
+    ) {
+      if (expiration) return null
+      throw Error('目标已变化，请重新查询')
+    }
+    const competing =
+      agent.inbox.nextStep.length ||
+      agent.inbox.nextTurn.length ||
+      (agent.status !== 'idle' &&
+        (!running ||
+          running.agent !== agent ||
+          running.end !== session.seq ||
+          !running.inputs.every(
+            ({ data }: any) =>
+              data.source.kind === 'goal' &&
+              data.source.goalId === current?.id &&
+              data.source.revision === current?.revision &&
+              data.source.round > 0,
+          )))
+    if (competing) {
+      if (expiration && action === 'pause') return goals.disarm(agent) ?? null
+      throw Error('无法确认当前轮只属于此目标，未中断或修改')
+    }
+    if (action === 'create') return goals.create(agent, { objective: objective! })
+    if (!current) throw Error('会话没有当前目标')
+    const ref = { id: current.id, revision: current.revision }
+    if (action === 'edit') return goals.edit(agent, ref, { objective: objective! })
+    return goals[action](agent, ref)
+  }
+
+  private async openTurn(sessionId: string, goalTurn = false) {
     const agent = this.ctx.agents.get(sessionId)
     if (
       agent?.status !== 'running' ||
@@ -230,7 +306,11 @@ export class Delivery {
       if (i >= 0) {
         if (page[i].type === 'turn/end') return
         events = page.slice(i).concat(events)
-        const inputs = events.filter((e) => e.type === 'user/message' && isTurnInput(e.data))
+        const inputs = events.filter(
+          (e) =>
+            e.type === 'user/message' &&
+            (isTurnInput(e.data) || (goalTurn && e.data.source.kind === 'goal' && e.data.source.round > 0)),
+        )
         if (!inputs.length) return
         const ref = { sessionId, start: page[i].seq as number, inputId: inputs.at(-1).data.id as string }
         return { ref, agent, session, end, events, inputs }
@@ -428,8 +508,31 @@ export class Delivery {
     checkTarget()
     const found = await this.ctx.sessionController.resolveAgent(sessionId)
     if ('error' in found) throw found.error
+    let checkpoint: number | undefined
+    if (request.afterMessageId) {
+      const { session } = found.agent
+      checkpoint = session.seq
+      // Only follow the latest completed input. A later turn or user intervention changes the context.
+      const recent: any[] = await session.readEvents(Math.max(0, session.seq - 256), session.seq)
+      const start = recent.findLastIndex((e) => e.type === 'turn/start')
+      const inputs = recent
+        .slice(start)
+        .filter((e) => e.type === 'user/message' && (isTurnInput(e.data) || e.data.source.kind === 'goal'))
+      if (
+        start < 0 ||
+        inputs.length !== 1 ||
+        inputs[0].data.id !== request.afterMessageId ||
+        recent.findLast((e) => e.type === 'turn/end')?.data.reason.kind !== 'completed'
+      )
+        throw Error('无法确认最后一轮仍是原交办')
+    }
     const checkReady = () => {
       checkTarget()
+      if (checkpoint !== undefined) {
+        if (found.agent.session.seq !== checkpoint) throw Error('目标会话已出现新活动')
+        const goal = this.ctx.get('goals')?.get(found.agent)
+        if (goal && goal.phase !== 'complete') throw Error('原生目标仍在跟踪，未重复催办')
+      }
       const { status, inbox } = found.agent
       if (this.ctx.agentPresets.presetForSession(found.agent.session) === 'gw-assistant') {
         throw Error('不能向助理会话交办任务')
