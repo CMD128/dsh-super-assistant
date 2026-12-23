@@ -73,4 +73,33 @@ export async function retry({ workspace, create, rpc, ask, model, snapshot, unti
     hold.resolve()
     model.hold = undefined
   }
+
+  for (const [action, hidden] of [
+    ['close', true],
+    ['restore', false],
+    ['archive', true],
+  ]) {
+    await until(
+      async () => !(await rpc('session/state', { sessionId: main })).running,
+      '看板操作前主会话空闲',
+    )
+    const marker = '请整理看板的原交办 ' + action
+    model.commands.unshift({
+      marker,
+      tool: 'assistant_tasks',
+      args: {},
+      then: { tool: 'assistant_task_manage', args: { taskId: old.id, action } },
+    })
+    await ask(main, marker)
+    await until(
+      async () =>
+        (await snapshot()).tasks.some((t) => t.id === old.id && t.status === 'closed' && t.hidden === hidden),
+      '看板操作 ' + action,
+    )
+  }
+  await until(async () => !(await rpc('session/state', { sessionId: main })).running, '看板操作完成')
+  const after = await snapshot()
+  assert.equal(after.tasks.filter((t) => t.callerId === main).length, 3)
+  assert.equal(after.drafts.length, 0)
+  console.log('PASS DSH 无限制助理在主会话核对旧任务、结束跟踪、恢复与归档，未重新交办')
 }

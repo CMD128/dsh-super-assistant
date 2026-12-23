@@ -383,6 +383,7 @@ try {
       'assistant_session_read',
       'assistant_session_search',
       'assistant_session_status',
+      'assistant_task_manage',
       'assistant_tasks',
     ],
   )
@@ -403,7 +404,7 @@ try {
       ),
     '跨会话召回',
   )
-  console.log('PASS 标准模式完整工具集加 12 个助理工具，按本轮内容召回，新会话记得确认的事实')
+  console.log('PASS 标准模式完整工具集加 13 个助理工具，按本轮内容召回，新会话记得确认的事实')
   const memoryId = JSON.stringify(
     requests.find(
       (r) =>

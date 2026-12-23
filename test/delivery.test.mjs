@@ -635,3 +635,88 @@ test('跨会话转交真实图片块，纯文本目标拒绝整条消息', async
   await delivery.send({ ...request, images: [image] })
   assert.deepEqual(sent[0].content.at(-1), { type: 'image', attachment: image })
 })
+
+function failedStartup() {
+  const enqueue = {
+    type: 'agent/inbox/spliced',
+    data: { target: 'next-turn', start: 0, inserted: [{ id: 'mine' }] },
+  }
+  const take = { target: 'next-turn', start: 0, inserted: [], removedCount: 1 }
+  return [
+    enqueue,
+    start(1),
+    { type: 'agent/inbox/spliced', data: take },
+    enqueue,
+    {
+      type: 'turn/end',
+      data: {
+        turn: 1,
+        reason: {
+          kind: 'error',
+          error: {
+            code: 'UNKNOWN',
+            message:
+              'working-directory: directory does not exist: "/test/example"; the current working directory "/test/example" is also unavailable',
+          },
+        },
+      },
+    },
+    { type: 'agent/inbox/spliced', data: { ...take, outcome: 'canceled' } },
+  ]
+}
+
+test('启动失败退回队列后已撤销，释放旧任务并告知目录失效', async () => {
+  const delivery = history(failedStartup(), { queue: [] })
+  const result = await delivery.inspect('s1', 'mine', true)
+  assert.equal(result.status, 'failed')
+  assert.match(result.detail, /工作目录/)
+  assert(!result.detail.includes('/test/example'))
+})
+
+test('同一消息仍在排队、撤销的是别的槽位、替换另一个输入或没有撤销证据时不解锁', async () => {
+  const events = failedStartup()
+  const pending = history(events.slice(0, -1), { queue: [{ id: 'mine' }] })
+  assert.equal((await pending.inspect('s1', 'mine')).status, 'delivered')
+  for (const patch of [
+    { start: 1 },
+    { target: 'next-step' },
+    { inserted: [{ id: 'replacement' }] },
+    { outcome: undefined },
+  ]) {
+    const log = failedStartup()
+    Object.assign(log.at(-1).data, patch)
+    assert.equal((await history(log).inspect('s1', 'mine')).status, 'review')
+  }
+  assert.equal((await history(events.slice(0, -1)).inspect('s1', 'mine')).status, 'review')
+  const cold = await history([...events, start(2), input('other'), end(2, 'completed')]).inspect(
+    's1',
+    'mine',
+    true,
+  )
+  assert.equal(cold.status, 'failed')
+  assert.match(cold.detail, /工作目录/)
+})
+
+test('助理结束跟踪前检查目标运行状态、待输入和冷热队列，读不到队列时拒绝', async () => {
+  const { delivery, controller } = host()
+  const state = { running: false, pendingInput: [], queue: [] }
+  controller.state = async () => state
+  const idle = () => delivery.idleForReview('a')
+  assert.equal(await idle(), true)
+  state.running = true
+  assert.equal(await idle(), false)
+  state.running = false
+  state.pendingInput = ['approval']
+  assert.equal(await idle(), false)
+  state.pendingInput = []
+  state.queue = [{ id: 'm' }]
+  assert.equal(await idle(), false)
+  state.queue = null
+  controller.projections = async () => ({ kind: 'missing' })
+  assert.equal(await idle(), false)
+  const inbox = { 'next-turn': [], 'next-step': [{ id: 'm' }] }
+  controller.projections = async () => ({ kind: 'sequenced', values: { inbox } })
+  assert.equal(await idle(), false)
+  inbox['next-step'] = []
+  assert.equal(await idle(), true)
+})

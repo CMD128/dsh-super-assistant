@@ -2,6 +2,7 @@ import { imageBlocks, requireVision, type ImageRef } from './images.ts'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import { observe } from './observation.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { SessionEventMap } from '@deepseek-ai/dsh-session/types'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-subagent'
 
@@ -492,6 +493,18 @@ export class Delivery {
     return this.page(sessionId, state.cursor, beforeSeq, term)
   }
 
+  async idleForReview(sessionId: string) {
+    const ctrl = this.ctx.sessionController
+    const signal = new AbortController().signal
+    const state = await ctrl.state({ sessionId }, signal)
+    if (state.running || state.pendingInput.length) return false
+    if (state.queue !== null) return state.queue.length === 0
+    // Inactive sessions have no live queue. Check the persisted inbox instead.
+    const view = await ctrl.projections({ sessionId }, signal)
+    const inbox = view?.kind === 'sequenced' ? view.values.inbox : undefined
+    return inbox?.['next-turn']?.length === 0 && inbox?.['next-step']?.length === 0
+  }
+
   async status(sessionId: string) {
     const ctrl = this.ctx.sessionController
     const signal = new AbortController().signal
@@ -539,6 +552,10 @@ export class Delivery {
     const inserted = this.inserts.get(this.ctx.agents?.get(sessionId)?.session)
     let reply = ''
     let reason: string | undefined
+    let directoryError = false
+    // Events arrive newest first. Only the very next mutation of this queue
+    // can prove that the original slot was dropped without a replacement.
+    let nextTurnSplice: SessionEventMap['agent/inbox/spliced'] | undefined
     let conflict: string | undefined
     let mixed = false
     const results = new Map<string, boolean>()
@@ -562,6 +579,7 @@ export class Delivery {
           activity.length = 0
           reply = ''
           reason = undefined
+          directoryError = false
           conflict = undefined
           mixed = false
           results.clear()
@@ -569,13 +587,38 @@ export class Delivery {
           failures = 0
           failedReadStep = undefined
           wroteBeforeRead = false
-        } else if (type === 'agent/inbox/spliced' && data.inserted.some(matches)) {
+        } else if (type === 'agent/inbox/spliced') {
+          const next = nextTurnSplice
+          if (data.target === 'next-turn') nextTurnSplice = data
+          const index = data.inserted.findIndex(matches)
+          if (index < 0) continue
+          const slot = data.start + index
+          if (
+            data.target === 'next-turn' &&
+            next?.outcome === 'canceled' &&
+            !next.inserted.length &&
+            slot >= next.start &&
+            slot < next.start + (next.removedCount ?? 0)
+          ) {
+            if (reason === 'error')
+              return {
+                status: 'failed',
+                detail:
+                  directoryError && readProgress
+                    ? '工作目录不可用，启动失败。原消息已撤出队列，修复目录后可重新交办。'
+                    : '目标会话启动失败，原消息已撤出队列。',
+              }
+            return { status: 'cancelled', detail: '原消息已从执行队列撤销。' }
+          }
           // The driver may have claimed the input before user/message is visible.
           return state.running
             ? { status: 'delivered', detail: '已接收，等待目标轮次记录' }
             : { status: 'review', detail: '有收件记录，尚未核对到执行轮次' }
         } else if (type === 'turn/end') {
           reason = data.reason.kind
+          directoryError =
+            data.reason.error?.code === 'WORKING_DIRECTORY_UNAVAILABLE' ||
+            data.reason.error?.message?.includes('working-directory: directory does not exist:') === true
         } else if (type === 'assistant/message' && !reply && !data.interrupted) {
           reply = data.message.content
             .filter((part: any) => part.type === 'text')

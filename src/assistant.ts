@@ -161,6 +161,7 @@ type Transport = Partial<Pick<Delivery, 'scheduler'>> &
     | 'prepareReport'
     | 'reportOutcome'
     | 'inspect'
+    | 'idleForReview'
     | 'contains'
     | 'status'
     | 'history'
@@ -210,7 +211,13 @@ type Draft = (
 type Target = { sessionId: string; start: number; inputId: string }
 const sameTarget = (a: Target, b: Target) =>
   a.sessionId === b.sessionId && a.start === b.start && a.inputId === b.inputId
-type DeliverySlot = { workspaceId: string; sessionId: string; createdId?: string; taskId?: string }
+type DeliverySlot = {
+  workspaceId: string
+  sessionId: string
+  createdId?: string
+  taskId?: string
+  blockedBy?: string
+}
 export type OwnerTurn = {
   images?: ImageRef[]
   targets?: Target[]
@@ -220,6 +227,7 @@ export type OwnerTurn = {
   deliveryCount?: number
   deliveries?: DeliverySlot[]
   controls?: DeliverySlot[]
+  board?: { revision: number; rows: Map<string, Observed> }
   pendingDelivery?: string
 }
 const supplemental = /补充|追加|再加|再让|再帮|顺便|我更希望|改为重点|重点分析|还要|也要|再分析/
@@ -365,6 +373,15 @@ function endTracking(row: Task): Task {
 function archiveReadResult(row: Task): Task {
   // hideAt applies read status to completed tasks, unless explicitly restored.
   return row.status === 'review' && row.answered ? endTracking(row) : row
+}
+function acknowledge(row: Task): Task {
+  if (!row.receipt || row.seen === row.receipt) return row
+  const cancel = row.reportMode && row.reportMode !== 'card'
+  return archiveReadResult({
+    ...row,
+    seen: row.receipt,
+    ...(cancel ? { chatPending: false, wake: undefined } : {}),
+  })
 }
 function hideAt(t: Task, delay: 'now' | 'hour' | 'day' | 'never' = 'hour') {
   if (t.hidden !== undefined) return t.hidden ? 0 : undefined
@@ -1803,9 +1820,13 @@ export class Assistant {
         const deliveries = (turn.deliveries ??= [])
         const { workspaceId, sessionId } = draft
         if (
-          deliveries.some(
-            (d) => d.workspaceId === workspaceId && (d.sessionId === sessionId || d.createdId === sessionId),
-          )
+          deliveries.some((d) => {
+            if (d.workspaceId !== workspaceId || (d.sessionId !== sessionId && d.createdId !== sessionId))
+              return false
+            // This slot was refused before send. Only its original blocker can release it.
+            const blocker = d.blockedBy && this.store.get(d.blockedBy)
+            return !(blocker && blocker.kind === 'task' && (finished(blocker.status) || blocker.ended))
+          })
         )
           throw Error('本轮已执行或尝试向这个目标投递，请核对回执，勿重复提交')
         slot = { workspaceId, sessionId }
@@ -1827,7 +1848,7 @@ export class Assistant {
       if (draft.kind === 'task' || draft.kind === 'message') {
         // Accepting an existing draft keeps it available until the send is registered.
         if (replacedId) draft.id = replacedId
-        ref = await this.dispatch(draft, { automatic: !replacedId })
+        ref = await this.dispatch(draft, { automatic: !replacedId, slot })
         if (slot && !slot.sessionId) slot.createdId = ref.sessionId
         if (draft.kind === 'task') {
           if (slot) slot.taskId = draft.id
@@ -1916,7 +1937,11 @@ export class Assistant {
 
   private async dispatch(
     draft: Extract<Draft, { kind: 'message' | 'task' }>,
-    { automatic, unchanged }: { automatic?: boolean; unchanged?: () => boolean } = {},
+    {
+      automatic,
+      unchanged,
+      slot,
+    }: { automatic?: boolean; unchanged?: () => boolean; slot?: DeliverySlot } = {},
   ) {
     const key = draft.id
     const { workspaceId, sessionId, callerId, body } = draft
@@ -1993,7 +2018,10 @@ export class Assistant {
       const active = tasks.find(
         (t) => t.workspaceId === workspaceId && overlaps(t.sessionId) && !finished(t.status) && !t.ended,
       )
-      if (active) throw Error('工作区已有执行中或送达待核对的任务，未发送，请查看原任务 ' + active.id)
+      if (active) {
+        if (slot) slot.blockedBy = active.id
+        throw Error('工作区已有执行中或送达待核对的任务，未发送，请查看原任务 ' + active.id)
+      }
       if (sessionId)
         previousTaskId = tasks.find(
           (t) => t.callerId === callerId && t.workspaceId === workspaceId && t.sessionId === sessionId,
@@ -2079,13 +2107,7 @@ export class Assistant {
     const { taskId, receipt } = z.object({ taskId: id, receipt: revision }).parse(request)
     await this.changeTask(taskId, (row) => {
       if (!this.canAccess(row, true)) throw Error('目标已不可见')
-      if (row.receipt !== receipt || row.seen === receipt) return row
-      const cancel = row.reportMode && row.reportMode !== 'card'
-      return archiveReadResult({
-        ...row,
-        seen: receipt,
-        ...(cancel ? { chatPending: false, wake: undefined } : {}),
-      })
+      return row.receipt === receipt ? acknowledge(row) : row
     })
     return true
   }
@@ -2267,10 +2289,94 @@ export class Assistant {
       .sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
-  async taskHistory() {
+  private canManageTask(task: Task) {
+    const { settings } = this.config()
+    return (
+      settings.mode === 'unrestricted' &&
+      settings.workspaces.some((w) => w.id === task.workspaceId && w.read && w.deliver) &&
+      this.transport.contains(task.workspaceId, task.sessionId)
+    )
+  }
+
+  private boardActions(task: Task) {
+    const { hidden, unread } = receiptFlags(task, this.config().settings.autoHide)
+    const actions = unread ? ['read'] : []
+    if (task.status === 'review') actions.push('close')
+    if (finished(task.status)) actions.push(hidden ? 'restore' : 'archive')
+    return actions
+  }
+
+  async taskHistory(turn?: OwnerTurn) {
     const tasks = await this.tasks()
-    const { autoHide } = this.config().settings
-    return tasks.map(({ chatPending, aiPending, ...task }) => ({ ...task, ...receiptFlags(task, autoHide) }))
+    const {
+      revision,
+      settings: { autoHide },
+    } = this.config()
+    const rows = new Map<string, Observed>()
+    if (turn) turn.board = { revision, rows }
+    return tasks.map(({ chatPending, aiPending, ...task }) => {
+      if (turn?.text.trim() && !task.syncError && this.canManageTask(task)) rows.set(task.id, task)
+      return {
+        ...task,
+        ...receiptFlags(task, autoHide),
+        ...(rows.has(task.id) && { actions: this.boardActions(task) }),
+      }
+    })
+  }
+
+  async manageTask(turn: OwnerTurn, input: unknown) {
+    const { taskId, action } = z
+      .object({ taskId: id, action: z.enum(['read', 'archive', 'restore', 'close']) })
+      .parse(input)
+    if (this.config().settings.mode !== 'unrestricted' || !turn.text.trim())
+      throw Error('仅无限制模式下的用户轮次可管理任务')
+    const board = turn.board
+    const original = board?.rows.get(taskId)
+    if (!board || !original) throw Error('请先用 assistant_tasks 查询本轮允许管理的任务')
+    const check = (row: Task) => {
+      if (this.saving || this.config().revision !== board.revision || !this.canManageTask(row))
+        throw Error('管理授权已变化，请重新查询')
+      if (
+        row.status !== original.status ||
+        row.receipt !== original.receipt ||
+        row.seen !== original.seen ||
+        row.answered !== original.answered ||
+        row.ended !== original.ended ||
+        row.hidden !== original.hidden
+      )
+        throw Error('任务已变化，请重新查询最新回执')
+      if (!this.boardActions(row).includes(action)) throw Error('该任务当前不支持此操作，请重新查询')
+    }
+    const latest = (await this.tasks()).find((t) => t.id === taskId)
+    if (!latest || latest.syncError) throw Error('无法同步目标任务，未修改看板')
+    check(latest)
+    if (
+      (action === 'close' || (action === 'read' && latest.status === 'review' && latest.answered)) &&
+      !(await this.transport.idleForReview(latest.sessionId))
+    )
+      throw Error('仅可结束已确认空闲且无排队消息的会话跟踪')
+    const updated = await this.changeTask(taskId, (current) => {
+      check(current)
+      switch (action) {
+        case 'read':
+          return acknowledge(current)
+        case 'close':
+          return { ...endTracking(current), updatedAt: Date.now() }
+        case 'archive':
+          return { ...acknowledge(current), hidden: true }
+        case 'restore':
+          return { ...current, hidden: false }
+      }
+    })
+    board.rows.delete(taskId)
+    return {
+      executed: true,
+      taskId,
+      action,
+      status: updated.status,
+      ...receiptFlags(updated, this.config().settings.autoHide),
+      notice: '仅更新任务看板。未停止会话、重发任务或验收产物。',
+    }
   }
 
   async closeReview(key: string, receipt: number | undefined) {

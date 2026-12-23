@@ -166,14 +166,23 @@ export function apply(ctx: any) {
   )
   register(
     'assistant_tasks',
-    '查询交办历史。hidden 为 true 的任务不计入当前看板，unread 仅表示有未读回执。completed 仅为执行者报告，closed 已结束跟踪，partial 是部分完成，review 需核对。ended 为 true 的旧轮已结束，用户明确追问时可以继续，禁止自动重派。',
+    '查询交办历史。actions 列出本轮可尝试的看板操作。hidden 为 true 的任务不计入当前看板，unread 仅表示有未读回执。completed 仅为执行者报告，closed 已结束跟踪，partial 是部分完成，review 需核对。ended 为 true 的旧轮已结束，用户明确追问时可以继续，禁止自动重派。',
     {},
     async (_a, caller, turn) => {
       const add = candidates(turn)
-      const tasks = await app.taskHistory()
+      const tasks = await app.taskHistory(turn)
       for (const task of tasks) if (task.callerId === caller) add(task.live?.ref)
       return tasks
     },
+  )
+  register(
+    'assistant_task_manage',
+    '无限制模式中管理已授权工作区的看板，先用 assistant_tasks 核对。read 标记回执已读，已答复待核对项会结束跟踪。close 只结束空闲且无排队的待核对项。archive 将终态任务标为已读并隐藏，restore 恢复显示。不会停止、重发或删除任务。',
+    {
+      taskId: '本轮 assistant_tasks 返回的完整 id',
+      action: '从该任务 actions 选择 read、close、archive 或 restore',
+    },
+    (args, _caller, turn) => app.manageTask(turn, args),
   )
   register('assistant_search', '查询记忆，返回短摘录和来源。', { query: '关键词' }, (a) =>
     app.search(a.query).map((n) => app.cite(n)),

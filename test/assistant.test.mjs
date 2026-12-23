@@ -2173,11 +2173,12 @@ test('汇报轮能只读查询，不能采纳执行方的再次交办、项目�
         create_project: { projectName: 'x' },
         schedule: { action: 'create' },
         session_control: { sessionId: 'a', action: 'stop' },
+        task_manage: { taskId: ref.taskId, action: 'close' },
       }[name] ?? {},
       { agent },
     )
   assert((await call('tasks')).includes(ref.taskId))
-  for (const name of ['draft', 'create_project', 'schedule', 'session_control'])
+  for (const name of ['draft', 'create_project', 'schedule', 'session_control', 'task_manage'])
     await assert.rejects(call(name), /只读/)
   await app.save({ revision: 1, settings: { ...settings, workspaces: [] } })
   await assert.rejects(call('tasks'), /只读/)
@@ -2633,4 +2634,126 @@ test('同一目标同一文字但不同图片的草稿分别保留', async () =>
     'first',
     'second',
   ])
+})
+
+test('无限制助理核对旧任务后可同轮重试一次，看板操作本身不发送消息', async () => {
+  const { app, transport, sent, a } = multiWorkspace()
+  transport.idleForReview = async () => true
+  const { taskId } = await app.propose('main', a, { text: '请交办检索' })
+  const turn = { text: '结束那条没跑起来的旧记录，再交办一次' }
+  const close = () => app.manageTask(turn, { taskId, action: 'close' })
+  await assert.rejects(app.propose('main', a, turn), /待核对/)
+  await assert.rejects(close(), /assistant_tasks/)
+  const [old] = await app.taskHistory(turn)
+  assert.deepEqual(old.actions, ['read', 'close'])
+  const result = await close()
+  assert.equal(result.status, 'closed')
+  assert.equal(result.hidden, true)
+  assert.equal(result.unread, false)
+  assert.deepEqual(sent, ['a'])
+  assert.equal((await app.propose('main', a, turn)).executed, true)
+  await assert.rejects(app.propose('main', a, turn), /重复提交/)
+  assert.deepEqual(sent, ['a', 'a'])
+})
+
+test('助理已读与网页规则一致，能恢复与归档，不能删除或变更执行结果', async () => {
+  const { app, transport, a, sent } = multiWorkspace()
+  transport.inspect = async () => ({ status: 'completed', detail: '交付报告' })
+  const { taskId } = await app.propose('main', a, { text: '请交办检索' })
+  const turn = { text: '整理看板' }
+  for (const [action, hidden] of [
+    ['read', true],
+    ['restore', false],
+    ['archive', true],
+  ]) {
+    const [row] = await app.taskHistory(turn)
+    assert(row.actions.includes(action))
+    const result = await app.manageTask(turn, { taskId, action })
+    assert.equal(result.hidden, hidden)
+    assert.equal(result.unread, false)
+    assert.equal(result.status, 'completed')
+  }
+  await assert.rejects(app.manageTask(turn, { taskId, action: 'delete' }))
+  assert.deepEqual(sent, ['a'])
+})
+
+test('看板管理拒绝忙碌、回执已变、同步失败及权限不足，不能靠读回执结束活动任务', async () => {
+  const { app, transport, a } = multiWorkspace()
+  const { taskId } = await app.propose('main', a, { text: '请交办检索' })
+  const turn = { text: '结束跟踪' }
+  const manage = (action = 'close') => app.manageTask(turn, { taskId, action })
+  transport.idleForReview = async () => false
+  transport.inspect = async () => ({ status: 'review', answered: true, detail: '尚待核对' })
+  await app.taskHistory(turn)
+  await assert.rejects(manage(), /空闲/)
+  await assert.rejects(manage('read'), /空闲/)
+  transport.inspect = async () => {
+    throw Error('读取失败')
+  }
+  await assert.rejects(manage(), /同步/)
+  transport.inspect = async () => ({ status: 'review', detail: '新回执' })
+  transport.idleForReview = async () => true
+  await assert.rejects(manage(), /已变化/)
+  await app.taskHistory(turn)
+  await app.save({
+    revision: 1,
+    settings: { ...settings, mode: 'unrestricted', workspaces: [{ id: 'w1', read: true, deliver: false }] },
+  })
+  await assert.rejects(manage(), /授权|管理/)
+  assert.equal((await app.taskHistory(turn))[0].actions, undefined)
+  await assert.rejects(manage(), /管理|assistant_tasks/)
+  await app.save({ revision: 2, settings: { ...settings, mode: 'assistant' } })
+  await app.taskHistory(turn)
+  await assert.rejects(manage(), /无限制/)
+  assert.equal((await app.tasks())[0].status, 'review')
+})
+
+test('一次交办的发送回执丢失时，即使当轮结束跟踪也不能放开同一目标的重复发送', async () => {
+  const { app, transport, sent, a } = multiWorkspace()
+  const send = transport.send
+  transport.send = async (args) => {
+    await send(args)
+    throw Error('回执丢失')
+  }
+  transport.idleForReview = async () => true
+  const turn = { text: '交办检索，如果回执丢了就结束跟踪' }
+  await assert.rejects(app.propose('main', a, turn), /丢失/)
+  const [row] = await app.taskHistory(turn)
+  await app.manageTask(turn, { taskId: row.id, action: 'close' })
+  await assert.rejects(app.propose('main', a, turn), /重复提交/)
+  assert.deepEqual(sent, ['a'])
+})
+
+test('看板操作等待目标状态时，网页已读不能被过期的结束跟踪覆盖', async () => {
+  const { app, transport, a } = multiWorkspace()
+  const { taskId } = await app.propose('main', a, { text: '交办检索' })
+  const turn = { text: '结束旧任务跟踪' }
+  const [old] = await app.taskHistory(turn)
+  transport.idleForReview = async () => {
+    await app.ack({ taskId, receipt: old.receipt })
+    return true
+  }
+  await assert.rejects(app.manageTask(turn, { taskId, action: 'close' }), /已变化/)
+  const [row] = await app.taskHistory(turn)
+  assert.equal(row.status, 'review')
+  assert.equal(row.unread, false)
+  assert.equal(row.hidden, false)
+})
+
+test('旧回执在重新核对时已证实启动失败，更新原任务并允许明确要求的重试，无须手动关闭', async () => {
+  const { app, transport, a, sent } = multiWorkspace()
+  const { taskId } = await app.propose('main', a, { text: '交办检索' })
+  const turn = { text: '核对后重试搜索' }
+  await assert.rejects(app.propose('main', a, turn), /待核对/)
+  transport.inspect = async () => ({ status: 'failed', detail: '工作目录不可用，原消息已撤出队列' })
+  const [failed] = await app.taskHistory(turn)
+  assert.equal(failed.id, taskId)
+  assert.equal(failed.status, 'failed')
+  assert(!failed.actions.includes('close'))
+  assert.deepEqual(sent, ['a'])
+  const retry = await app.propose('main', a, turn)
+  assert.equal(retry.executed, true)
+  assert.notEqual(retry.taskId, taskId)
+  await assert.rejects(app.propose('main', a, turn), /重复提交/)
+  assert.deepEqual(sent, ['a', 'a'])
 })
