@@ -124,7 +124,7 @@ test('A5/A6 跨重启核对同一任务的证据，投递不算完成，撤权�
 })
 
 import { Memory } from '../src/memory.ts'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 test('A2/A3 仅确认后写入和删除，撤销资料集后不再自动召回', async (t) => {
@@ -2975,4 +2975,37 @@ test('交接记录目录不能再作为普通资料源挂载绕过项目授权',
     }),
     /交接记录目录/,
   )
+})
+
+test('普通更正不能扩大原会话范围，不能跟随分组删减交接的成员', async (t) => {
+  const { app, write, scope } = projectNotes(t)
+  await write('星湾', '原始记录')
+  const [n] = app.search('原始记录')
+  await write('星湾', '更新记录', { noteId: n.id, sessionId: undefined })
+  assert.deepEqual(app.read(n.id).entry.members, [{ workspaceId: 'w1', sessionId: 'a' }])
+  const members = [
+    { workspaceId: 'w1', sessionId: 'a' },
+    { workspaceId: 'w2', sessionId: 'b' },
+  ]
+  const change = (revision, ms) =>
+    app.save({ revision, settings: { ...scope, groups: [{ name: '联调', members: ms }] } })
+  await change(1, members)
+  const group = { workspaceId: undefined, sessionId: undefined, group: '联调' }
+  await write('联调', '旧样本', group)
+  const [joint] = app.search('旧样本')
+  await change(2, members.slice(0, 1))
+  await write('联调', '混合样本', { ...group, noteId: joint.id })
+  assert.deepEqual(app.read(joint.id).entry.members, members)
+  await app.save({ revision: 3, settings: { ...scope, workspaces: settings.workspaces } })
+  assert.deepEqual(app.search('混合样本'), [])
+})
+test('用户仅修改 Markdown 标题也会使旧删除稿失效', async (t) => {
+  const { app, write, scope } = projectNotes(t)
+  await write('星湾', '原始记录')
+  const [n] = app.search('原始记录')
+  const path = join(scope.sources[0].path, app.read(n.id).path)
+  const { id: draftId } = await app.propose('main', { kind: 'forget', noteId: n.id }, { text: '删除星湾' })
+  writeFileSync(path, readFileSync(path, 'utf8').replace('# 星湾', '# 更名'))
+  await assert.rejects(app.submit(draftId), /资料已变化/)
+  assert.equal(app.read(n.id).title, '更名')
 })

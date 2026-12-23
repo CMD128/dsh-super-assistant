@@ -669,6 +669,9 @@ function factory(require: (id: 'react') => typeof React) {
       const projectsTab = tab === '项目'
       const container = useRef<HTMLDivElement>(null)
       const restore = useRef(initial?.scroll)
+      const overviewReady = useSyncExternalStore(subscribe, () =>
+        overview ? feed?.callerId === monitor?.sessionId && !feed?.compact : false,
+      )
       // DSH portals its directory browser to document.body, outside the native
       // modal's interactive subtree. Let the picker own focus until it closes.
       useLayoutEffect(() => {
@@ -784,10 +787,10 @@ function factory(require: (id: 'react') => typeof React) {
           container.current.querySelector('.gw-expanded')?.scrollIntoView({ block: 'start' })
           reveal.current = undefined
         }
-        if (restore.current === undefined) return
+        if (restore.current === undefined || (overview && !overviewReady)) return
         container.current.scrollTop = restore.current
         restore.current = undefined
-      }, [data, tab, reading])
+      }, [data, tab, reading, overview, overviewReady])
 
       // Refresh visible snapshots without overwriting unsaved settings or manual actions.
       useEffect(() => {

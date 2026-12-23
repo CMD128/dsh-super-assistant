@@ -223,6 +223,7 @@ type Draft = (
   images?: ImageRef[]
   reportMode?: Task['reportMode']
   edit?: PlanEdit
+  previousTitle?: string
   previous?: string
   entry?: Entry
   previousEntry?: Entry
@@ -1867,11 +1868,14 @@ export class Assistant {
           if (kind === 'project') {
             const prior = note?.entry?.category === 'project' ? note.entry.members : undefined
             if (request.group && request.workspaceId) throw Error('请指定工作区或分组之一')
-            const members = request.group
-              ? config.settings.groups?.find((g) => g.name === request.group)?.members
-              : request.workspaceId
-                ? [{ workspaceId: request.workspaceId, sessionId: request.sessionId || undefined }]
-                : prior
+            // Corrections keep the original audience, even if a group has been edited.
+            const members =
+              prior ??
+              (request.group
+                ? config.settings.groups?.find((g) => g.name === request.group)?.members
+                : request.workspaceId
+                  ? [{ workspaceId: request.workspaceId, sessionId: request.sessionId || undefined }]
+                  : undefined)
             if (!members?.length) throw Error('项目交接需要指定可读的工作区、会话或已有分组')
             entry = { ...origin, category: kind, members }
             if (!this.visibleEntry(entry)) throw Error('关联项目无阅读权限或会话已移出')
@@ -1882,6 +1886,7 @@ export class Assistant {
         ...base,
         ...request,
         target: source,
+        previousTitle: note?.title,
         previous: note?.text,
         previousEntry: note?.entry,
         entry,
@@ -2112,6 +2117,7 @@ export class Assistant {
       const note = draft.noteId ? this.read(draft.noteId) : undefined
       if (
         draft.revision !== revision ||
+        note?.title !== draft.previousTitle ||
         note?.text !== draft.previous ||
         JSON.stringify(note?.entry) !== JSON.stringify(draft.previousEntry)
       )
@@ -2718,6 +2724,7 @@ export class Assistant {
     )
     return {
       callerId,
+      compact,
       main: settings.main,
       focus,
       tasks,
