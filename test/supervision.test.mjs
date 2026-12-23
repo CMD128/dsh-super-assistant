@@ -144,3 +144,40 @@ test('中断后只能对已核实的原轮继续，不能对换轮后的会话�
   assert(!valid())
   await assert.rejects(delivery.afterStop(ref), /新输入|变化/)
 })
+
+test('原生定时触发的普通轮次支持补充与中断', async () => {
+  const { agent, add, delivery, calls } = live()
+  add('turn/end')
+  add('turn/start')
+  add('user/message', {
+    id: 'change',
+    source: { kind: 'schedule' },
+    content: [{ type: 'text', text: '[SCHEDULE CHANGE]\nA scheduled task involving this session was changed.' }],
+  })
+  assert.equal(await delivery.live('s'), undefined)
+  add('user/message', {
+    id: 'timed',
+    source: { kind: 'schedule' },
+    content: [{ type: 'text', text: '[SCHEDULE REMINDER]\nThis is a scheduled message from the user' }],
+  })
+  const ref = (await delivery.live('s', 'timed'))?.ref
+  assert.equal(ref?.inputId, 'timed')
+  agent.steer = (msg) => calls.push(msg.content.at(-1).text)
+  await delivery.control(ref, 'append', () => true, 'main', '补充目录')
+  await delivery.control(ref, 'stop', () => true)
+  assert.deepEqual(calls, ['补充目录', { sessionId: 's' }])
+})
+
+test('定时任务同轮另有指令时不自动选目标，用户文字不能冒充计划通知', async () => {
+  for (const [kind, text] of [
+    ['schedule', '[SCHEDULE REMINDER]\nAnother task'],
+    ['user', '[SCHEDULE CHANGE]\nAnother task'],
+  ]) {
+    const { add, delivery } = live()
+    add('turn/end')
+    add('turn/start')
+    add('user/message', { id: 'timed', source: { kind: 'schedule' } })
+    add('user/message', { id: 'other', source: { kind }, content: [{ type: 'text', text }] })
+    assert.equal(await delivery.live('s', 'timed'), undefined)
+  }
+})

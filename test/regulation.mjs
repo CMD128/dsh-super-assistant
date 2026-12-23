@@ -71,6 +71,20 @@ export async function regulate({
     assert(await running(target))
     await finish()
     console.log('PASS 另一个项目由用户手动发起，单查它再暂停，只中断它，原交办继续运行')
+    await ask(manual, '整理日报布局，第二次等候核对')
+    await until(async () => await running(manual), '另一个手动会话继续')
+    const stop = '帮我把手动项目那边还在跑的会话强制停了'
+    model.commands.unshift({
+      marker: stop,
+      tool: 'assistant_session_status',
+      args: { sessionId: manual },
+      then: { tool: 'assistant_session_control', args: { sessionId: manual, action: 'stop' } },
+    })
+    await ask(main, stop)
+    await until(async () => !(await running(manual)), '同轮查状态再自然语言停止')
+    await finish()
+    assert(await running(target))
+    console.log('PASS 控制工具停止指定手动会话，其他项目继续')
     await trigger.click()
     const card = page.locator('.gw-monitor:visible article').filter({ hasText: body })
     await card.getByText('停止本轮', { exact: true }).waitFor()
@@ -78,10 +92,14 @@ export async function regulate({
     await page.screenshot({ path: 'artifacts/停止本轮.png' })
     await card.getByText('停止本轮', { exact: true }).click()
     await until(async () => !(await rpc('session/state', { sessionId: target })).running, '停止生效')
-    const receipt = page.locator('.gw-receipt:visible')
+    const task = await until(
+      async () =>
+        (await snapshot()).tasks.find((t) => t.title === body && t.receipt && t.status === 'cancelled'),
+      '中断任务已记录',
+    )
+    const receipt = page.locator('.gw-result[data-result="' + task.id + '/' + task.receipt + '"]')
     await receipt.getByText(/已中断/).waitFor()
     await delay(400)
-    const task = (await snapshot()).tasks.find((t) => t.title === body)
     assert.equal(task.status, 'cancelled')
     assert(task.receipt)
     await assert.rejects(
@@ -149,7 +167,12 @@ export async function regulate({
     await delay(1400)
     await page.goto(reopen)
     await until(async () => !(await rpc('session/state', { sessionId: target })).running, '插话执行')
-    await receipt.getByText(/待核对/).waitFor()
+    await page
+      .locator('.gw-result[data-unread=true]:visible')
+      .filter({ hasText: body })
+      .getByText(/待核对/)
+      .last()
+      .waitFor()
     const latest = (await snapshot()).tasks.find((t) => t.title === body)
     assert.equal(latest.status, 'review')
     assert(latest.receipt)

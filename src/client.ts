@@ -8,7 +8,10 @@ type Member = { workspaceId: string; sessionId?: string }
 type Settings = {
   briefing?: { mode: 'manual' | 'changes' | 'daily' | 'weekly'; time: string; day: number }
   groups?: { name: string; members: Member[] }[]
+  reportMode?: 'active' | 'card' | 'board'
+  reportDelay?: number
   autoSummary?: boolean
+  scheduleTime?: string
   autoHide?: 'now' | 'hour' | 'day' | 'never'
   mode?: 'confirm' | 'assistant' | 'unrestricted'
   projects?: { root: string; preset: string; read: boolean }
@@ -41,6 +44,8 @@ type PageProps = {
 }
 type Feed = Awaited<ReturnType<import('./assistant.ts').Assistant['monitor']>>
 type Snapshot = {
+  plans: Awaited<ReturnType<import('./assistant.ts').Assistant['plans']>>
+  planError?: string
   briefing?: { text: string; at: number; failed: boolean }
   pins: { workspaceId: string; sessionId?: string }[]
   personalDefaults: { projects: NonNullable<Settings['projects']>; memory?: Source }
@@ -58,7 +63,12 @@ type Snapshot = {
   }[]
   drafts: {
     id: string
-    kind: 'message' | 'task' | 'write' | 'forget' | 'project'
+    kind: 'message' | 'task' | 'write' | 'forget' | 'project' | 'schedule'
+    feedback?: string
+    when?: string
+    preset?: string
+    destination?: string
+    edit?: { action: 'update' | 'delete' | 'pause' | 'resume' }
     projectName?: string
     parentDir?: string
     title: string
@@ -81,6 +91,7 @@ type Snapshot = {
     hideAt?: number
     live?: Feed['tasks'][number]['live']
     ai?: string
+    reportStatus?: 'spoken' | 'fallback'
     canHide: boolean
     summary: string
     brief?: string
@@ -110,6 +121,7 @@ const confirmLabels = {
   project: '确认创建',
   message: '确认发送',
   task: '确认交办',
+  schedule: '确认定时操作',
   write: '确认写入',
   forget: '确认删除',
 }
@@ -314,13 +326,20 @@ function factory(require: (id: 'react') => typeof React) {
         note && h('small', { role: 'status' }, note),
       )
     }
-    function Receipts({ sessionId }: { sessionId: string }) {
-      const value = useFeed()
+    // A mounted chat node can be far above the viewport. Keep the dock for unseen results.
+    const visibleResults = new Set<Element>()
+    const visibilityListeners = new Set<() => void>()
+    function subscribeVisibility(fn: () => void) {
+      visibilityListeners.add(fn)
+      return () => {
+        visibilityListeners.delete(fn)
+      }
+    }
+    function visible(key: string) {
+      return [...visibleResults].some((el) => el.getAttribute('data-result') === key)
+    }
+    function ReadButton({ report }: { report: Feed['reports'][number] }) {
       const [error, setError] = useState('')
-      const home = useContext(HomeContext)
-      if (home || typeof value === 'string' || value.callerId !== sessionId || !value.reports.length)
-        return null
-      const [report] = value.reports
       async function ack() {
         try {
           const res = await remote.ack({ taskId: report.taskId, receipt: report.receipt })
@@ -331,6 +350,31 @@ function factory(require: (id: 'react') => typeof React) {
           setError(e instanceof Error ? e.message : String(e))
         }
       }
+      return h(
+        Fragment,
+        null,
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'gw-link',
+            title: report.archiveOnRead ? '已读后收进「已隐藏」，保留交办结果' : '标为已读',
+            onClick: ack,
+          },
+          '已读',
+        ),
+        error && h('small', { role: 'alert' }, error),
+      )
+    }
+    function Receipts({ sessionId }: { sessionId: string }) {
+      const value = useFeed()
+      const home = useContext(HomeContext)
+      const report = useSyncExternalStore(subscribeVisibility, () =>
+        typeof value === 'string'
+          ? undefined
+          : value.reports.find((r) => !visible(r.taskId + '/' + r.receipt)),
+      )
+      if (home || typeof value === 'string' || value.callerId !== sessionId || !report) return null
       return h(
         'div',
         { className: 'gw-assist gw-embedded gw-receipt', role: 'status' },
@@ -365,18 +409,8 @@ function factory(require: (id: 'react') => typeof React) {
             report.title,
             h('small', null, report.ai ? 'AI 总结 · ' + report.ai : report.summary),
           ),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'gw-link',
-              title: report.archiveOnRead ? '已读后收进「已隐藏」，保留交办结果' : '标为已读',
-              onClick: ack,
-            },
-            '已读',
-          ),
+          h(ReadButton, { report }),
         ),
-        error && h('small', null, error),
       )
     }
     const resultKind = 'gw-assistant-result'
@@ -411,16 +445,45 @@ function factory(require: (id: 'react') => typeof React) {
       node: { data: { taskId: string; receipt: number } }
     }) {
       const value = useFeed()
-      if (typeof value === 'string' || value.callerId !== sessionId) return null
-      const report = value.messages[node.data.taskId]
-      if (report?.receipt !== node.data.receipt) return null
-      return h(
-        'div',
-        { className: 'gw-assist gw-embedded gw-result' },
-        h(
+      const report =
+        typeof value !== 'string' && value.callerId === sessionId
+          ? value.messages[node.data.taskId]
+          : undefined
+      const el = useRef<HTMLDivElement>(null)
+      const current = report?.receipt === node.data.receipt
+      useEffect(() => {
+        const card = el.current
+        if (!current || !card || !report?.unread) return
+        function mark(element: Element, show: boolean) {
+          if (visibleResults.has(element) === show) return
+          if (show) visibleResults.add(element)
+          else visibleResults.delete(element)
+          visibilityListeners.forEach((fn) => fn())
+        }
+        const observer = new IntersectionObserver((entries) => mark(card, entries.at(-1)!.isIntersecting))
+        observer.observe(card)
+        return () => {
+          observer.disconnect()
+          mark(card, false)
+        }
+      }, [current, report?.unread, node.data.receipt, node.data.taskId])
+      if (!report || !current) return null
+      if (report.reportStatus === 'spoken')
+        return h(
           'div',
-          { className: 'gw-row' },
-          h('small', null, ['交办结果', report.workspace, states[report.status]].filter(Boolean).join(' · ')),
+          { className: 'gw-assist gw-embedded gw-source' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'gw-link',
+              title: report.title,
+              onClick: () => open(report.sessionId),
+            },
+            '↳ 来自 ',
+            report.workspace ?? '执行会话',
+            ' · 查看原文',
+          ),
           h(
             'button',
             {
@@ -430,9 +493,55 @@ function factory(require: (id: 'react') => typeof React) {
             },
             '查看任务',
           ),
+          report.unread && report.status === 'review' && h(ReadButton, { report }),
+        )
+      const long = report.text.length > 260 || report.text.split('\n').length > 5
+      const state = report.status === 'cancelled' ? '已中断' : states[report.status]
+      const show = () => showPage({ tab: '任务', expanded: report.taskId, history: report.hidden })
+      return h(
+        'div',
+        {
+          ref: el,
+          className: 'gw-assist gw-embedded gw-result',
+          'data-result': report.taskId + '/' + report.receipt,
+          'data-unread': report.unread,
+        },
+        h(
+          'div',
+          { className: 'gw-row' },
+          h(
+            'button',
+            { type: 'button', className: 'gw-link gw-result-label', onClick: show },
+            [
+              report.reportStatus === 'fallback' ? '主动汇报未完成，已保留回执' : '交办结果',
+              report.workspace,
+              state,
+            ]
+              .filter(Boolean)
+              .join(' · '),
+          ),
+          h(
+            'div',
+            { className: 'gw-actions' },
+            report.unread && h(ReadButton, { report }),
+            h('button', { type: 'button', className: 'gw-link', onClick: show }, '查看任务'),
+          ),
         ),
-        h('strong', null, report.title),
-        h('div', null, report.text),
+        h('strong', { title: report.title }, report.title.replace(/https?:\/\/\S+/g, '链接')),
+        report.ai && h('div', null, '助理汇报 · ' + report.ai),
+        long || report.ai
+          ? h(
+              Fragment,
+              null,
+              !report.ai && h('div', null, report.summary),
+              h('details', null, h('summary', null, '展开执行方答复'), h('div', null, report.text)),
+            )
+          : h('div', null, report.text),
+        h(
+          'button',
+          { type: 'button', className: 'gw-link gw-origin', onClick: () => open(report.sessionId) },
+          '进入执行会话',
+        ),
       )
     }
     ctx.slots.inject('conversation.chat.node', () =>
@@ -539,6 +648,7 @@ function factory(require: (id: 'react') => typeof React) {
       }
       const [picker, setPicker] = useState<'project' | number>()
       const [data, setData] = useState<Snapshot>()
+      const [keepSchedules, setKeepSchedules] = useState(false)
       const [edit, setEdit] = useState<{ settings: Settings; revision: number }>()
       const [tab, setTab] = useState<Tab>(embedded ? '设置' : (initial?.tab ?? '首页'))
       const composer = initial?.composer === true
@@ -614,7 +724,10 @@ function factory(require: (id: 'react') => typeof React) {
           }
           if (!embedded || method === 'save') updateMain(result.value.settings.main)
           if (method !== 'snapshot') activity('')
-          if (method === 'save') setEdit(undefined)
+          if (method === 'save') {
+            setEdit(undefined)
+            setKeepSchedules(false)
+          }
           setNotice(
             {
               snapshot: '',
@@ -742,6 +855,54 @@ function factory(require: (id: 'react') => typeof React) {
       const chatting = tab === '首页' && !!homeId && homeId === chatId
       const button = (text: string, action: () => void, cls = '', graphic?: React.ReactNode) =>
         h('button', { type: 'button', className: cls, onClick: action, disabled: pending }, graphic, text)
+
+      function automation(snap: Snapshot, preview = false) {
+        const list = snap.plans
+        if (!list.length && !snap.planError) return null
+        const display = preview ? list.filter((p) => p.next).slice(0, 3) : list
+        if (!display.length && !snap.planError) return null
+        return h(
+          'section',
+          { className: 'gw-schedules', 'aria-label': '自动化计划' },
+          h(
+            'div',
+            { className: 'gw-row' },
+            h('h3', null, preview ? '近期计划' : '定时任务', h('small', null, display.length)),
+            button('管理自动化任务', () => ctx.layout.selectPanel('schedules'), 'gw-link'),
+          ),
+          snap.planError && h('p', { role: 'alert' }, snap.planError),
+          ...display.map((p) =>
+            h(
+              'div',
+              { key: p.id, className: 'gw-row gw-plan' },
+              h(
+                'span',
+                { title: p.target },
+                h('strong', null, p.title),
+                h('small', null, p.target.split(' · session-')[0], ' · ', p.rule),
+              ),
+              h(
+                'span',
+                null,
+                p.running
+                  ? '执行中'
+                  : p.next
+                    ? '下次 ' + new Date(p.next).toLocaleString()
+                    : p.status === 'paused'
+                      ? '已暂停'
+                      : '已结束',
+                !preview &&
+                  h(
+                    'small',
+                    null,
+                    p.owned ? '助理创建' : '原生计划',
+                    p.lastDelivered ? ' · 最近送达 ' + new Date(p.lastDelivered).toLocaleString() : '',
+                  ),
+              ),
+            ),
+          ),
+        )
+      }
 
       function home(snap: Snapshot) {
         const tasks = snap.tasks.filter((t) => (t.hideAt ?? Infinity) > Date.now())
@@ -903,6 +1064,7 @@ function factory(require: (id: 'react') => typeof React) {
                 null,
                 brief.text ? '上次生成失败，保留了此前的简报。' : '上次生成失败，请检查默认模型。',
               ),
+            automation(snap, true),
             pendingCount > 0 && section('待你处理', attention, true),
             active.length > 0 && section('进行中', active),
             !pendingCount &&
@@ -973,7 +1135,8 @@ function factory(require: (id: 'react') => typeof React) {
           const workspace = snap.workspaces.find((w) => w.id === task.workspaceId)
           const time = new Date(task.updatedAt)
           const full = expanded === task.id
-          const showSession = !session || (session.title !== task.title && session.title !== (full ? task.brief : task.summary))
+          const showSession =
+            !session || (session.title !== task.title && session.title !== (full ? task.brief : task.summary))
           return h(
             'article',
             { key: task.id, className: 'gw-task' + (full ? ' gw-expanded' : '') },
@@ -1001,7 +1164,12 @@ function factory(require: (id: 'react') => typeof React) {
                 onClick: () => setExpanded(full ? '' : task.id),
               },
               h('span', { className: 'gw-title' }, task.title),
-              h('span', { className: 'gw-place' }, workspace?.name, showSession && ' / ' + (session?.title ?? '会话不可用')),
+              h(
+                'span',
+                { className: 'gw-place' },
+                workspace?.name,
+                showSession && ' / ' + (session?.title ?? '会话不可用'),
+              ),
               !full && task.summary !== task.title && h('span', { className: 'gw-summary' }, task.summary),
               h(
                 'span',
@@ -1014,7 +1182,8 @@ function factory(require: (id: 'react') => typeof React) {
               h(
                 'div',
                 { className: 'gw-body' },
-                task.brief && h('p', null, '交办目标 · ', task.brief),
+                task.reportStatus === 'fallback' && h('p', null, '主动汇报未完成，请查看以下原始回执。'),
+                task.brief && task.brief !== task.title && h('p', null, '交办目标 · ', task.brief),
                 task.ai && h('p', null, 'AI 总结 · ', task.ai),
                 task.syncError && h('p', { role: 'alert' }, task.syncError),
                 task.detail,
@@ -1045,6 +1214,7 @@ function factory(require: (id: 'react') => typeof React) {
         return h(
           'div',
           null,
+          automation(snap),
           snap.drafts.length > 0 &&
             h(
               'section',
@@ -1062,9 +1232,30 @@ function factory(require: (id: 'react') => typeof React) {
                     d.kind === 'task' ? '交办并跟踪' : d.kind === 'message' ? '单次消息' : d.title,
                   ),
                   h('p', null, '来自 ', caller?.title || d.callerId),
-                  d.kind === 'project'
-                    ? h('p', null, '创建于 ', d.parentDir ?? snap.settings.projects?.root, '/', d.target)
-                    : h('p', null, send ? '发往 ' : '资料位置 ', d.target),
+                  d.kind === 'schedule'
+                    ? h(
+                        'p',
+                        null,
+                        d.edit
+                          ? { pause: '暂停', resume: '恢复', delete: '删除', update: '修改' }[d.edit.action]
+                          : '创建',
+                        ' · ',
+                        d.when,
+                        ' · ',
+                        d.target,
+                        d.preset ? ' · ' + d.preset : '',
+                        d.destination === 'fresh' ? ' · 每次新建' : '',
+                        d.edit
+                          ? ''
+                          : d.feedback === 'main'
+                            ? ' · 每次回传'
+                            : d.feedback === 'brief'
+                              ? ' · 仅看板和简报'
+                              : ' · 异常回传',
+                      )
+                    : d.kind === 'project'
+                      ? h('p', null, '创建于 ', d.parentDir ?? snap.settings.projects?.root, '/', d.target)
+                      : h('p', null, send ? '发往 ' : '资料位置 ', d.target),
                   d.kind === 'write' &&
                     d.noteId &&
                     h(
@@ -1077,13 +1268,17 @@ function factory(require: (id: 'react') => typeof React) {
                   h(
                     'p',
                     null,
-                    d.kind === 'project'
-                      ? '将新建目录、工作区和首个会话。有任务时会立即发送并跟踪。'
-                      : send
-                        ? '可能唤醒目标会话。请核对收件人及内容，避免转交私人资料。'
-                        : d.kind === 'forget'
-                          ? '将删除上述笔记，无法在此撤销。'
-                          : '将保存上述内容，供其他助理会话查阅。',
+                    d.kind === 'schedule'
+                      ? d.edit?.action === 'delete'
+                        ? '删除计划及投递历史，已入队的消息不会撤回。'
+                        : '按 DSH 主机时区执行。运行将使用目标会话权限和模型额度。'
+                      : d.kind === 'project'
+                        ? '将新建目录、工作区和首个会话。有任务时会立即发送并跟踪。'
+                        : send
+                          ? '可能唤醒目标会话。请核对收件人及内容，避免转交私人资料。'
+                          : d.kind === 'forget'
+                            ? '将删除上述笔记，无法在此撤销。'
+                            : '将保存上述内容，供其他助理会话查阅。',
                   ),
                   h(
                     'div',
@@ -1289,6 +1484,7 @@ function factory(require: (id: 'react') => typeof React) {
         const frequency = value.briefing ?? { mode: 'manual' as const, day: 1, time: '09:00' }
         const project = value.projects
         const change = (patch: Partial<Settings>) => {
+          if (patch.workspaces) setKeepSchedules(false)
           setEdit({ settings: { ...value, ...patch }, revision: edit?.revision ?? snap.revision })
           setNotice('')
         }
@@ -1299,6 +1495,12 @@ function factory(require: (id: 'react') => typeof React) {
         const mainOptions = snap.sessions.filter((s) => s.assistant)
         const workspaceName = (id: string) => snap.workspaces.find((w) => w.id === id)?.name ?? id
         const grants = snap.workspaces
+        const revokedPlans = snap.plans.filter(
+          (p) =>
+            p.owned &&
+            p.status === 'active' &&
+            !value.workspaces.some((w) => w.id === p.workspaceId && w.deliver && w.read),
+        )
         const expired = value.workspaces.filter((w) => !grants.some((x) => x.id === w.id)).length
         const close = () => setPicker(undefined)
         return h(
@@ -1335,7 +1537,11 @@ function factory(require: (id: 'react') => typeof React) {
             {
               onSubmit(e: React.FormEvent) {
                 e.preventDefault()
-                void run('save', { settings: value, revision: edit?.revision ?? snap.revision })
+                void run('save', {
+                  settings: value,
+                  keepSchedules: revokedPlans.length > 0 && keepSchedules,
+                  revision: edit?.revision ?? snap.revision,
+                })
               },
             },
             h(
@@ -1560,21 +1766,67 @@ function factory(require: (id: 'react') => typeof React) {
                 { className: 'gw-block gw-project-fields' },
                 h('h3', null, '任务回执'),
                 h(
-                  'label',
-                  null,
-                  h('input', {
-                    type: 'checkbox',
-                    checked: !!value.autoSummary,
-                    onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
-                      change({ autoSummary: e.target.checked }),
-                  }),
-                  '新交办结束后生成 AI 总结',
+                  'select',
+                  {
+                    'aria-label': '任务反馈方式',
+                    value: value.reportMode ?? 'active',
+                    onChange: (e: React.ChangeEvent<HTMLSelectElement>) =>
+                      change({ reportMode: e.target.value as Settings['reportMode'] }),
+                  },
+                  h('option', { value: 'active' }, '助理主动汇报'),
+                  h('option', { value: 'card' }, '卡片回执'),
+                  h('option', { value: 'board' }, '仅看板'),
                 ),
-                h(
-                  'p',
-                  null,
-                  '原始回执始终保留。开启后将每项可读任务的标题和结果摘要交给默认模型，额外消耗额度。',
-                ),
+                (value.reportMode ?? 'active') === 'active'
+                  ? h(
+                      Fragment,
+                      null,
+                      h(
+                        'p',
+                        null,
+                        '新交办有结果时，发起助理会用当前模型回复，额外消耗额度。忙时等下一轮，答复会保留在聊天记录中。',
+                      ),
+                      h(
+                        'label',
+                        null,
+                        '合并等待时间',
+                        h(
+                          'select',
+                          {
+                            'aria-label': '合并等待时间',
+                            value: value.reportDelay ?? 15,
+                            onChange: (e: React.ChangeEvent<HTMLSelectElement>) =>
+                              change({ reportDelay: Number(e.target.value) }),
+                          },
+                          ...[0, 5, 15, 30, 60, 120, 300].map((n) =>
+                            h('option', { key: n, value: n }, n ? n + ' 秒' : '立即汇报'),
+                          ),
+                        ),
+                      ),
+                      h('p', null, '等待期间的结果一起汇报。失败或需要你处理时不等待。'),
+                    )
+                  : value.reportMode === 'board'
+                    ? h('p', null, '仅在任务看板查看结果。')
+                    : h(
+                        Fragment,
+                        null,
+                        h(
+                          'label',
+                          null,
+                          h('input', {
+                            type: 'checkbox',
+                            checked: !!value.autoSummary,
+                            onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                              change({ autoSummary: e.target.checked }),
+                          }),
+                          '卡片附带 AI 总结',
+                        ),
+                        h(
+                          'p',
+                          null,
+                          '原始回执始终保留。开启后将每项可读任务的标题和结果摘要交给默认模型，额外消耗额度。',
+                        ),
+                      ),
               ),
               h(
                 'div',
@@ -1704,6 +1956,23 @@ function factory(require: (id: 'react') => typeof React) {
               h(
                 'div',
                 { className: 'gw-block' },
+                h('h3', null, '定时任务'),
+                h(
+                  'label',
+                  null,
+                  '每日默认时刻（DSH 主机时间）',
+                  h('input', {
+                    type: 'time',
+                    value: value.scheduleTime ?? '',
+                    onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                      change({ scheduleTime: e.target.value || undefined }),
+                  }),
+                ),
+                h('p', null, '仅用于明确要求每天执行、未指定时刻的新计划。留空时先询问。已有计划不变。'),
+              ),
+              h(
+                'div',
+                { className: 'gw-block' },
                 h('h3', null, '任务看板'),
                 h(
                   'select',
@@ -1784,6 +2053,18 @@ function factory(require: (id: 'react') => typeof React) {
                 h(
                   'div',
                   { className: 'gw-save' },
+                  revokedPlans.length > 0 &&
+                    h(
+                      'label',
+                      null,
+                      h('input', {
+                        type: 'checkbox',
+                        checked: keepSchedules,
+                        onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                          setKeepSchedules(e.target.checked),
+                      }),
+                      '撤权后保留 ' + revokedPlans.length + ' 个助理计划运行（默认暂停，手动计划不变）',
+                    ),
                   snap.drafts.length > 0 &&
                     h('p', null, '保存后，当前 ', snap.drafts.length, ' 份待确认草稿会失效。'),
                   h(
@@ -1792,6 +2073,7 @@ function factory(require: (id: 'react') => typeof React) {
                     edit &&
                       button('放弃更改', () => {
                         setEdit(undefined)
+                        setKeepSchedules(false)
                         void refresh()
                       }),
                     h('button', { type: 'submit', className: 'gw-primary', disabled: pending }, '保存设置'),
@@ -2378,7 +2660,7 @@ function factory(require: (id: 'react') => typeof React) {
                 h('span', { className: 'gw-badge', 'data-status': t.status }, states[t.status]),
               ),
               h('strong', null, t.title),
-              h('p', null, t.summary),
+              t.summary !== t.title && h('p', null, t.summary),
               h(Controls, { live: t.live }),
               link('进入会话', () => visit(t.sessionId, '监视')),
             ),

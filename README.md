@@ -2,7 +2,13 @@
 
 在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的一个主会话里，把任务交给不同工作区，跟踪进度，在原会话收到结果。Markdown 笔记保存在你选定的目录里。
 
-**0.8.0-alpha.1 预览版** · [安装与使用](USAGE.md) · [English](#english) · [MIT](LICENSE)
+**0.8.0-alpha.2.3 预览版** · [安装与使用](USAGE.md) · [English](#english) · [MIT](LICENSE)
+
+## 本版变化
+
+- **交办结果回到原会话。** 新交办的跟踪任务默认唤醒发起助理，结合原问题回答，支持继续追问。默认合并 15 秒内的结果，忙时等空闲。主动汇报会额外使用模型额度，可在[交办反馈](USAGE.md#交办反馈)里改用卡片或仅看板。旧回执不会补发。
+- **定时任务。** 可以从聊天创建、查询、调整和暂停 [DSH 原生计划](USAGE.md#定时执行)。日常成功默认留在看板，需要单独通知时说「结果回主会话」。
+- **运行中控制。** 可以追加要求、催进度和停止指定会话的本轮执行。修复了计划变更通知和定时任务同时到达时，追加指令找不到目标的问题。多条真实指令仍需先核对。
 
 ## 试试这三句话
 
@@ -20,15 +26,15 @@
 
 已在 Linux、Node.js 24.24.0 和 DSH Web 0.3.0-rc.4 验证。需要已安装的 DSH 和 pnpm。安装在运行 DSH Web 的机器和用户环境中。插件沿用宿主的模型和额度。
 
-1. 从 [GitHub Release](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.1) 下载 `dsh-gw-assistant-0.8.0-alpha.1.tgz` 和 `SHA256SUMS`，进入下载目录。
+1. 从 [GitHub Release](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.2.3) 下载 `dsh-gw-assistant-0.8.0-alpha.2.3.tgz` 和 `SHA256SUMS`，进入下载目录。
 2. 先核对校验值，再安装到 Web 配置。
 
 ```bash
 sha256sum -c SHA256SUMS
-dsh plugin --profile web add --offline ./dsh-gw-assistant-0.8.0-alpha.1.tgz
+dsh plugin --profile web add --offline ./dsh-gw-assistant-0.8.0-alpha.2.3.tgz
 ```
 
-3. 等在途任务结束，处理好未提交的草稿，重启 DSH Web。新建「私人助理」预设会话，在「私人助理 → 设置」里绑定主会话、选择专用记忆目录和工作区权限，保存。
+3. 等在途任务结束，处理好未提交的草稿，重启 DSH Web。升级用户可以继续使用原主会话，建议检查任务回执和执行方式。首次安装请新建「私人助理」预设会话，在「私人助理 → 设置」里绑定主会话、选择专用记忆目录和工作区权限，保存。
 4. 首次试用建议选择「逐项确认」，只开放一个测试工作区。也可以按[隔离试用说明](USAGE.md#先在独立环境试用)使用独立配置。
 
 **权限提醒**　已授权的会话内容和笔记片段可能发送给当前模型。无限制模式可直接交办部署、重启等操作，目标会话可能立即执行。不要把凭据目录或整个主目录设为记忆目录。重启和保存设置会清空未提交的草稿。
@@ -47,7 +53,9 @@ npm pack --ignore-scripts
 
 DSH Super Assistant is a personal assistant plugin for DeepSeek Harness Web. Delegate tasks across workspaces, monitor progress, receive results in the originating conversation, and search Markdown notes. The interface is primarily in Chinese.
 
-Download the [preview package](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.1) and its checksum. Run the installation commands above, restart DSH Web when idle, and choose the 私人助理 preset. Start with a dedicated notes directory and a read-only test workspace. Authorized content may reach your model provider. Unrestricted mode can send instructions for immediate execution.
+New tracked tasks now default to a follow-up in the originating assistant session. This uses additional model quota. Select card or board-only feedback in settings to opt out. This release also adds native scheduling and in-flight controls.
+
+Download the [preview package](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.2.3) and its checksum. Run the installation commands above, restart DSH Web when idle, and choose the 私人助理 preset. Start with a dedicated notes directory and a read-only test workspace. Authorized content may reach your model provider. Unrestricted mode can send instructions for immediate execution.
 
 ## License
 

@@ -10,6 +10,14 @@ declare module '@deepseek-ai/dsh-session/types' {
   }
 }
 
+// DSH can inject a change notice before the scheduled delivery in the same turn.
+function isTurnInput(data: { source?: { kind: string }; content?: ReturnType<typeof createUserMessage>['content'] }) {
+  const kind = data.source?.kind
+  if (kind !== 'schedule') return kind === 'user' || kind === 'agent-message'
+  const parts = data.content
+  return !(parts?.length === 1 && parts[0].type === 'text' && parts[0].text.startsWith('[SCHEDULE CHANGE]\n'))
+}
+
 type Result = {
   status: 'delivered' | 'running' | 'blocked' | 'failed' | 'cancelled' | 'review' | 'completed'
   detail: string
@@ -37,8 +45,12 @@ type Summary = {
 
 // Completion means the target reported verifiable evidence, not that its tests were independently rerun.
 function reportedResult(reply: string, request: string): Result {
+  const answer =
+    reply.length <= 6000
+      ? reply
+      : reply.slice(0, 4500) + '\n…中间部分已省略，完整结果请查看原会话…\n' + reply.slice(-1500)
   if (/^(?:我会|我将|我打算|计划先|接下来我会)/.test(reply))
-    return { status: 'review', detail: '执行方描述了计划，请核对是否已交付。\n' + reply.slice(0, 360) }
+    return { status: 'review', detail: '执行方描述了计划，请核对是否已交付。\n' + answer }
   const text = reply.replace(/[*`]/g, '')
   const verdict = text.replace(/\b0\s*项?\s*(?:failed|errors?|failures?|失败|错误)/gi, '')
   const negative =
@@ -50,17 +62,33 @@ function reportedResult(reply: string, request: string): Result {
   )
   const artifact = /^\s*(?:证据|依据)\s*[:：].*(?:https?:\/\/\S+|[\w\-\u4e00-\u9fff]+\.[a-z]\w*\b)/im
   if (!partial && !negative.test(verdict) && (tests.test(text) || artifact.test(text))) {
-    return { status: 'completed', detail: reply.slice(0, 400) }
+    return { status: 'completed', detail: answer }
   }
   if (reply && /[只仅]需?回复|用.{1,6}句话回复/.test(request))
-    return { status: 'review', detail: '已收到文字回复，请核对内容。\n' + reply.slice(0, 360) }
-  return { status: 'review', detail: '请核对结果依据。' + reply.slice(0, 360) }
+    return { status: 'review', detail: '已收到文字回复，请核对内容。\n' + answer }
+  return { status: 'review', detail: '请核对结果依据。' + answer }
 }
 
 export class Delivery {
   private readonly ctx: any
   constructor(ctx: any) {
     this.ctx = ctx
+  }
+
+  workspacePath(workspaceId: string): string {
+    const path = this.ctx.workspaceRegistry.get(workspaceId)?.path
+    if (!path) throw Error('工作区目录不可用')
+    return path
+  }
+  workspaceOf(path: string): string | undefined {
+    const matches = this.ctx.workspaceRegistry.list().filter((w: Workspace) => w.path === path)
+    return matches.length === 1 ? matches[0].id : undefined
+  }
+
+  scheduler(): Pick<import('@deepseek-ai/dsh-schedule').ScheduleService, 'catalog' | 'create' | 'edit'> {
+    const service = this.ctx.get('schedule')
+    if (!service) throw Error('DSH 未启用自动化任务服务')
+    return service
   }
 
   contains(workspaceId: string, sessionId: string): boolean {
@@ -88,7 +116,10 @@ export class Delivery {
 
   async createSession(workspaceId: string, agentPreset: string | undefined, title: string): Promise<string> {
     const session = await this.ctx.sessionController.create({ workspaceId, agentPreset })
-    if (!this.contains(workspaceId, session.sessionId) || (agentPreset && session.agentPreset !== agentPreset))
+    if (
+      !this.contains(workspaceId, session.sessionId) ||
+      (agentPreset && session.agentPreset !== agentPreset)
+    )
       throw Error('新会话的工作区或预设与请求不符')
     // DSH only derives titles from human prompts. A relay never triggers that path.
     try {
@@ -150,9 +181,7 @@ export class Delivery {
       if (i >= 0) {
         if (page[i].type === 'turn/end') return
         events = page.slice(i).concat(events)
-        const inputs = events.filter(
-          (e) => e.type === 'user/message' && ['user', 'agent-message'].includes(e.data.source?.kind),
-        )
+        const inputs = events.filter((e) => e.type === 'user/message' && isTurnInput(e.data))
         if (!inputs.length) return
         const ref = { sessionId, start: page[i].seq as number, inputId: inputs.at(-1).data.id as string }
         return { ref, agent, session, end, events, inputs }
@@ -254,9 +283,7 @@ export class Delivery {
     const end = agent.session.seq
     const events: any[] = await agent.session.readEvents(ref.start, end)
     const last = events.findLast((e) => e.type === 'turn/start' || e.type === 'turn/end')
-    const input = events.findLast(
-      (e) => e.type === 'user/message' && ['user', 'agent-message'].includes(e.data.source?.kind),
-    )
+    const input = events.findLast((e) => e.type === 'user/message' && isTurnInput(e.data))
     const valid = () =>
       this.ctx.agents.get(ref.sessionId) === agent &&
       agent.status === 'idle' &&
@@ -285,6 +312,55 @@ export class Delivery {
     if (!present() || this.ctx.agentPresets.presetForSession(session) !== 'gw-assistant' || !allowed()) return
     appendPluginRecord(session, 'plugin:gw-assistant/result', { taskId, receipt })
     if (!(await this.ctx.sessions.flush(session))) throw Error('交办结果未确认写入发起会话')
+  }
+
+  // Correlate the last visible text and end of the exact native turn, including after a restart.
+  async reportOutcome(caller: string, wake: { id: string; after: number }) {
+    const found = await this.ctx.sessionController.resolveAgent(caller)
+    if ('error' in found) throw found.error
+    const agent = found.agent
+    const events: any[] = await agent.session.readEvents(wake.after, agent.session.seq)
+    let received = false,
+      answered = false
+    for (const { type, data } of events) {
+      if (type === 'user/message' && data.id === wake.id) received = true
+      if (!received) continue
+      if (type === 'assistant/message' && !data.interrupted)
+        answered = data.message.content.some((p: any) => p.type === 'text' && p.text.trim())
+      if (type === 'turn/end') return answered && data.reason.kind === 'completed' ? 'spoken' : 'fallback'
+    }
+    if (agent.status !== 'idle' || agent.inbox.nextTurn.some((m: any) => m.id === wake.id)) return 'pending'
+    return 'fallback'
+  }
+
+  // Return a single-use enqueue operation only for the original, idle assistant.
+  async prepareReport(callerId: string, senderId: string, count: number) {
+    const found = await this.ctx.sessionController.resolveAgent(callerId)
+    if ('error' in found) throw found.error
+    const { agent } = found
+    const ready = () => {
+      if (
+        this.ctx.agentPresets.presetForSession(agent.session) !== 'gw-assistant' ||
+        !this.ctx.workspaceRegistry.list().some((w: Workspace) => this.contains(w.id, callerId))
+      )
+        throw Error('原助理会话不可用')
+      return agent.status === 'idle' && !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length
+    }
+    if (!ready()) return
+    const input = createUserMessage({
+      source: { kind: 'agent-message', form: 'relay', senderSessionId: senderId as SessionId },
+      content: [{ type: 'text', text: '收到 ' + count + ' 项交办结果。' }],
+    })
+    const after = agent.session.seq
+    return {
+      id: input.id,
+      after,
+      send: () => {
+        if (!ready() || agent.session.seq !== after) return false
+        agent.followup(input)
+        return true
+      },
+    }
   }
 
   async send(request: Request): Promise<Reference> {
@@ -506,10 +582,7 @@ export class Delivery {
           )
             wroteBeforeRead = true
         } else if (type === 'user/message' && data.id !== messageId) {
-          if (
-            data.source?.kind === 'user' ||
-            (data.source?.kind === 'agent-message' && !inserted?.has(data.id))
-          ) {
+          if (isTurnInput(data) && (data.source.kind !== 'agent-message' || !inserted?.has(data.id))) {
             mixed = true
             conflict = '同轮还有其他输入，请核对结果归属'
           }

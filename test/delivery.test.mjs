@@ -568,3 +568,11 @@ test('交办结果只回原助理，归档、预设变更和加载时撤权均�
   await post()
   assert.equal(count, 2)
 })
+
+test('视频分析长答复的结论和文件路径能自动回传，超长时明确提示', async () => {
+  const text = '视频已保存。\n' + '分析段落。'.repeat(120) + '\n结论：评论主要讨论封面。\n依据：封面.png'
+  const delivered = async (reply) =>
+    history([start(1), input('mine'), answer(1, reply), end(1, 'completed')]).inspect('s1', 'mine', true)
+  assert.match((await delivered(text)).detail, /封面.png/)
+  assert.match((await delivered(text.repeat(20))).detail, /原会话/)
+})

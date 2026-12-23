@@ -1,5 +1,9 @@
 // Keep the workbench inside its host panel. The settings dialog owns its own scroll.
 export const css = `
+.gw-assist .gw-schedules .gw-plan {padding:10px 0; border-top:1px solid var(--gw-line); flex-wrap:wrap; gap:6px 16px}
+.gw-assist .gw-plan small {display:block; color:var(--gw-muted); margin:2px 0 0}
+.gw-assist .gw-plan span:last-child {font-variant-numeric:tabular-nums; font-size:13px}
+
 .gw-assist {
   --gw-muted:var(--dsw-alias-label-secondary,#626774);
   --gw-line:var(--dsw-alias-border-l2,#dedfe5);
@@ -13,9 +17,16 @@ export const css = `
 }
 .gw-assist.gw-embedded { height:auto; overflow:visible; background:none }
 .gw-assist, .gw-assist *:where(:not(.gw-compose *)) { box-sizing:border-box; min-width:0 }
+.gw-assist.gw-source {display:flex; flex-wrap:wrap; align-items:center; gap:0 12px; color:var(--gw-muted); margin:4px 0 12px}
+.gw-assist.gw-source button.gw-link {min-height:28px; color:inherit; font-size:13px; text-align:start; white-space:normal}
+.gw-assist.gw-source button.gw-link:hover {color:var(--gw-accent)}
 .gw-assist.gw-result { display:grid; gap:4px; margin:12px 0; padding:2px 0 2px 14px; border-inline-start:3px solid var(--gw-line); white-space:pre-wrap; font-size:15px }
 .gw-assist.gw-result .gw-row { font-size:13px; color:var(--gw-muted) }
 .gw-assist.gw-result .gw-row button { flex-shrink:0; min-height:26px; font-size:13px }
+.gw-assist.gw-result .gw-row { flex-wrap:wrap; gap:4px 12px }
+.gw-assist.gw-result .gw-row .gw-result-label { color:inherit; flex-shrink:1; text-align:start; white-space:normal }
+.gw-assist.gw-result .gw-actions { margin:0; gap:12px }
+.gw-assist.gw-result summary,.gw-assist.gw-result .gw-origin { cursor:pointer; justify-self:start; font-size:13px; color:var(--gw-accent) }
 .gw-assist.gw-receipt { padding-inline:var(--dsh-composer-side-clearance) }
 .gw-assist .gw-strip {display:flex; gap:10px; align-items:center; max-width:var(--dsh-composer-card-max-width); margin:0 auto; padding:6px 12px; border-radius:12px; border:1px solid var(--gw-line);background:var(--gw-card)}
 .gw-assist .gw-strip button:first-child {color:inherit;flex:1;text-align:left}

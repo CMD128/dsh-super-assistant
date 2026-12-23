@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 export async function navigation({ page, main, rpc, snapshot }) {
   const original = await snapshot()
-  const receipt = page.locator('.gw-receipt:visible')
+  const inline = (task) => page.locator('.gw-result[data-result="' + task.id + '/' + task.receipt + '"]')
+  const review = original.tasks.find(
+    (t) => t.title === '检查文件同步状态，验证中断' && t.callerId === main && t.status === 'review',
+  )
+  assert(review)
+  const receipt = inline(review)
   await rpc('session/rename', { sessionId: main, title: '无绑定回执检查' })
   await rpc('gwAssistant/save', { revision: original.revision, settings: { ...original.settings, main: '' } })
   await page.goto(new URL('/?unbound', page.url()).href)
@@ -25,7 +30,11 @@ export async function navigation({ page, main, rpc, snapshot }) {
   console.log('PASS 未绑定主会话时，原发起助理重开仍有自己的回执')
 
   const cancelled = original.tasks.find(
-    (t) => t.status === 'cancelled' && t.receipt !== t.seen && t.callerId === main,
+    (t) =>
+      t.title === '检查文件同步状态，验证中断' &&
+      t.status === 'cancelled' &&
+      t.receipt !== t.seen &&
+      t.callerId === main,
   )
   assert(cancelled)
   await rpc('gwAssistant/setHidden', { taskId: cancelled.id, hidden: false })
@@ -33,8 +42,8 @@ export async function navigation({ page, main, rpc, snapshot }) {
   await page.goto(new URL('/?restored#gw-assistant', page.url()).href)
   await receipt.getByText(/待核对/).waitFor()
   await receipt.getByText('已读', { exact: true }).click()
-  await receipt.getByText(/已中断/).waitFor()
-  await receipt.getByText(/已中断/).click()
+  const stopped = inline(cancelled)
+  await stopped.getByText(/已中断/).click()
   await page.locator('.gw-task .gw-body:visible').waitFor()
   assert.match(await page.locator('.gw-switch .gw-on').innerText(), /当前/)
   console.log('PASS 从中断回执进入已恢复的任务，打开当前列表及对应详情')

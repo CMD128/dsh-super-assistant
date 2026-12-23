@@ -81,7 +81,7 @@ async function rpc(method, request = {}) {
           type: 'client-request',
           rpcId: crypto.randomUUID(),
           method,
-          payload: { args: { request } },
+          payload: { args: method === 'schedule/catalog' ? {} : { request } },
         }),
       })
       return (await rep.json()).result
@@ -230,6 +230,7 @@ try {
     await workbench()
     await page.locator('.gw-nav').getByText('设置').click()
     assert.equal(await page.getByLabel('执行方式').inputValue(), 'unrestricted')
+    assert.equal(await page.getByLabel('任务反馈方式').inputValue(), 'active')
     await page.getByText(/部署、重启等指令也会直接发送/).waitFor()
     assert.equal(await page.getByLabel('基线权限').inputValue(), 'read')
     assert.equal(await page.getByLabel('旧授权权限').inputValue(), 'manage')
@@ -355,7 +356,9 @@ try {
     'assistant_draft',
     'assistant_project_overview',
     'assistant_read',
+    'assistant_schedule',
     'assistant_search',
+    'assistant_session_control',
     'assistant_session_read',
     'assistant_session_search',
     'assistant_session_status',
@@ -378,7 +381,7 @@ try {
       ),
     '跨会话召回',
   )
-  console.log('PASS 只开放 10 个助理工具，按本轮内容召回，新会话记得确认的事实')
+  console.log('PASS 只开放 12 个助理工具，按本轮内容召回，新会话记得确认的事实')
   const memoryId = JSON.stringify(
     requests.find(
       (r) =>
@@ -722,6 +725,7 @@ try {
     revision: before.revision,
     settings: {
       ...before.settings,
+      reportMode: 'card',
       workspaces: [
         { id: baselineWs, read: true, deliver: false },
         { id: project, deliver: true, read: true },
@@ -764,7 +768,7 @@ try {
   )
   const result = await until(async () => {
     const s = await snapshot()
-    const work = s.tasks.find((t) => t.title === body)
+    const work = s.tasks.find((t) => t.title === createTask.brief)
     return work && !['pending', 'running', 'delivered'].includes(work.status) && { s, work }
   }, '新会话在工作区内写出文件')
   const { s, work } = result
@@ -936,7 +940,7 @@ try {
     },
   })
   await ask(main, '新建项目梧桐，检查文件同步状态')
-  const liveCard = page.locator('.gw-task').filter({ hasText: '整理日报布局' })
+  const liveCard = page.locator('.gw-task').filter({ hasText: '核对手机端的日报卡片' })
   try {
     await liveCard.getByText('核对手机端的日报卡片和测试覆盖。').waitFor({ timeout: 12000 })
     assert(existsSync(join(root, '海风')))
@@ -975,7 +979,7 @@ try {
       .waitFor()
     await page
       .locator('.gw-monitor:visible article')
-      .filter({ hasText: '整理日报布局' })
+      .filter({ hasText: '核对手机端的日报卡片' })
       .getByText(/海风 · /)
       .waitFor()
     await delay(500)
@@ -1060,9 +1064,14 @@ try {
   await ask(main, '让项目主会话只读确定项目进展')
   await until(async () => !(await rpc('session/state', { sessionId: main })).running, '核查交办完成')
   assert.equal((await snapshot()).drafts.length, 0)
-  const received = () => requests.slice(startReadOnly).filter(
-    (r) => r.tools?.some((t) => t.name === 'web_fetch') && JSON.stringify(r.messages.at(-1)).includes(readOnly),
-  )
+  const received = () =>
+    requests
+      .slice(startReadOnly)
+      .filter(
+        (r) =>
+          r.tools?.some((t) => t.name === 'web_fetch') &&
+          JSON.stringify(r.messages.at(-1)).includes(readOnly),
+      )
   await until(() => received().length, '核查要求完整送达')
   assert.equal(received().length, 1)
   console.log('PASS 无限制模式只读查询部署现状，无需点确认，目标收到完整限制')
@@ -1075,9 +1084,14 @@ try {
   })
   const startDemo = requests.length
   await ask(main, '向项目甲发送：' + demoMessage)
-  const deliveredDemo = () => requests.slice(startDemo).filter(
-    (r) => r.tools?.some((t) => t.name === 'web_fetch') && JSON.stringify(r.messages.at(-1)).includes(demoMessage),
-  )
+  const deliveredDemo = () =>
+    requests
+      .slice(startDemo)
+      .filter(
+        (r) =>
+          r.tools?.some((t) => t.name === 'web_fetch') &&
+          JSON.stringify(r.messages.at(-1)).includes(demoMessage),
+      )
   await until(() => deliveredDemo().length, '部署演练消息送达')
   await until(async () => !(await rpc('session/state', { sessionId: main })).running, '主会话结束')
   assert.equal(deliveredDemo().length, 1)
@@ -1125,6 +1139,39 @@ try {
     model,
     requests,
     until,
+  })
+  await (
+    await import('./schedule.mjs')
+  ).automation({
+    workspace,
+    create,
+    snapshot,
+    rpc,
+    model,
+    ask,
+    until,
+    page,
+    requests,
+    restart: async () => {
+      await start()
+      return page
+    },
+  })
+  const { report } = await import('./report.mjs')
+  await report({
+    workspace,
+    create,
+    ask,
+    rpc,
+    snapshot,
+    model,
+    requests,
+    until,
+    page,
+    restart: async () => {
+      await start()
+      return page
+    },
   })
   if (process.env.TEST_TARBALL) {
     await stop()

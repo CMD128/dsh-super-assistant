@@ -13,7 +13,12 @@ const directory = {
     { id: 'b', workspaceId: 'w2', title: '私聊', assistant: false, busy: false },
   ],
 }
-const settings = { main: 'main', sources: [], workspaces: [{ id: 'w1', deliver: true, read: true }] }
+const settings = {
+  reportMode: 'card',
+  main: 'main',
+  sources: [],
+  workspaces: [{ id: 'w1', deliver: true, read: true }],
+}
 function setup(saved) {
   const rows = new Map()
   if (saved) rows.set('config', { kind: 'config', settings: saved, revision: 1 })
@@ -422,7 +427,11 @@ test('无限制模式仍须确认敏感记忆的写入、更正及笔记删除',
     memory.close()
     rmSync(path, { recursive: true })
   })
-  const { open } = setup({ ...settings, mode: 'unrestricted', sources: [{ id: '笔记', path, writable: true }] })
+  const { open } = setup({
+    ...settings,
+    mode: 'unrestricted',
+    sources: [{ id: '笔记', path, writable: true }],
+  })
   const app = open(memory)
   const write = { kind: 'write', source: '笔记', title: '偏好', body: '使用中文' }
   assert.equal((await app.propose('main', write, { text: '记一下，用中文' })).state, 'saved')
@@ -862,7 +871,8 @@ test('无限制模式的只读交办可询问部署现状并禁止部署、重�
     sent.push(message)
     return ref
   }
-  const body = '请以只读方式核查项目进展并汇报：目前做到哪一步、剩余待办、哪些已经部署或未部署。只读：不要修改任何文件、不要提交、不要部署、不要重启服务。'
+  const body =
+    '请以只读方式核查项目进展并汇报：目前做到哪一步、剩余待办、哪些已经部署或未部署。只读：不要修改任何文件、不要提交、不要部署、不要重启服务。'
   const request = { kind: 'task', workspaceId: 'w1', sessionId: 'a', body }
   const turn = { text: '另一个项目需要多大内存？让项目甲主会话只读确定项目进展' }
   const result = await app.propose('main', request, turn)
@@ -940,11 +950,18 @@ test('改派的正文违反只读限制时，保留尚未发送的原稿', async
   const app = open()
   const request = { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '只读核查进度' }
   const draft = await app.propose('main', request, { text: '先起草，只读核查进度' })
-  const rejected = await app.propose('main', { ...request, replaceId: draft.id, body: '重启服务' }, {
-    text: '改派这份只读核查任务',
-  })
+  const rejected = await app.propose(
+    'main',
+    { ...request, replaceId: draft.id, body: '重启服务' },
+    {
+      text: '改派这份只读核查任务',
+    },
+  )
   assert.equal(rejected.state, 'needs_clarification')
-  assert.deepEqual((await app.snapshot()).drafts.map((row) => row.id), [draft.id])
+  assert.deepEqual(
+    (await app.snapshot()).drafts.map((row) => row.id),
+    [draft.id],
+  )
 })
 
 test('无限制模式只追认同一会话上一轮的唯一原稿，不能改派或重发', async () => {
@@ -983,9 +1000,16 @@ test('无限制模式按本人明确追认发送含重启字样的原稿，不�
     return { sessionId: 'a', messageId: 'm' }
   }
   const previous = { text: '先起草：重启设备' }
-  const draft = await app.propose('main', {
-    kind: 'message', workspaceId: 'w1', sessionId: 'a', body: '重启设备',
-  }, previous)
+  const draft = await app.propose(
+    'main',
+    {
+      kind: 'message',
+      workspaceId: 'w1',
+      sessionId: 'a',
+      body: '重启设备',
+    },
+    previous,
+  )
   assert.equal(draft.executed, false)
   assert.deepEqual(sent, [])
   assert.equal((await app.followUp('main', { text: '直接发' }, previous))?.executed, true)
@@ -1572,4 +1596,653 @@ test('联动：另一端已撤权时，旧窗口未读条不能继续归档任�
   await app.save({ revision: 2, settings })
   assert.equal(app.reports('main')[0].unread, true)
   assert.equal((await app.monitor()).tasks.length, 1)
+})
+
+const lesson = {
+  kind: 'schedule',
+  workspaceId: 'w1',
+  sessionId: 'a',
+  title: '每日拓展',
+  when: '每天早上8点',
+  body: '写一篇拓展文章，先查过往目录，文末出三道题。',
+}
+test('明确要求每天在原会话写文章时，登记原生定时任务，不立即投递', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const created = []
+  transport.scheduler = () => ({
+    catalog: async () => [],
+    create: async (request, caller) => {
+      created.push({ request, caller })
+      return { id: 'timer', scheduledAt: '2030-01-01T00:00:00.000Z' }
+    },
+  })
+  const app = open()
+  const turn = { text: '在项目甲的测试会话设定时任务，每天早上8点：' + lesson.body }
+  const result = await app.propose('main', lesson, turn)
+  assert.equal(result.executed, true)
+  assert.equal(result.scheduleId, 'timer')
+  assert.equal(result.state, 'scheduled')
+  assert.deepEqual(created, [
+    {
+      caller: 'main',
+      request: {
+        title: lesson.title,
+        prompt: lesson.body,
+        target: { kind: 'session', sessionId: 'a' },
+        timing: {
+          kind: 'daily',
+          daily: { time: '08:00:00', time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+        },
+      },
+    },
+  ])
+  assert.equal((await app.snapshot()).tasks.length, 0)
+  await assert.rejects(app.propose('main', lesson, turn), /本轮/)
+})
+
+test('咨询、时间缺失或与原话冲突、越权和助理目标都不能登记或遗留可执行草稿', async () => {
+  const { open } = setup({
+    ...settings,
+    mode: 'unrestricted',
+    workspaces: [...settings.workspaces, { id: 'w2', read: true, deliver: false }],
+  })
+  const app = open()
+  for (const text of [
+    '如果开个定时任务，每天写一篇文章，应该在哪个工作区？',
+    '如果设定时任务，每天早上8点：' + lesson.body + '应该用哪个模式？',
+    '先别设定时任务，每天早上8点：' + lesson.body,
+    '在项目甲的测试会话设定时任务，每天早上8点半：' + lesson.body,
+    '在项目甲的测试会话设定时任务，每天：' + lesson.body,
+  ]) {
+    const r = await app.propose('main', lesson, { text })
+    assert.equal(r.state, 'needs_clarification')
+    assert.equal(r.executed, false)
+  }
+  const turn = { text: '在项目甲的测试会话设定时任务，每天早上8点：' + lesson.body }
+  await assert.rejects(app.propose('main', { ...lesson, workspaceId: 'w2', sessionId: 'b' }, turn), /权限/)
+  await assert.rejects(app.propose('main', { ...lesson, sessionId: 'main' }, turn), /不可用/)
+  assert.equal((await app.snapshot()).drafts.length, 0)
+})
+
+function schedules(mode = 'unrestricted') {
+  const { open, transport, rows } = setup({ ...settings, mode })
+  const list = []
+  const host = {
+    catalog: async () => structuredClone(list),
+    create: async ({ timing, ...request }, actor) => {
+      const entry = {
+        id: 'timer-' + list.length,
+        ...request,
+        ...timing,
+        ...timing[timing.kind],
+        timeZone: timing[timing.kind]?.time_zone,
+        status: 'active',
+        updatedAt: '2026-12-23T10:00:00Z',
+        scheduledAt: '2030-01-01T00:00:00Z',
+        involvedSessionIds: [actor],
+      }
+      list.push(entry)
+      return entry
+    },
+    edit: async ({ id, action, patch, expectedUpdatedAt }) => {
+      const entry = list.find((s) => s.id === id)
+      assert.equal(entry.updatedAt, expectedUpdatedAt)
+      if (action === 'delete') {
+        list.splice(list.indexOf(entry), 1)
+        return { id, deleted: true }
+      }
+      if (patch.active !== undefined) entry.status = patch.active ? 'active' : 'paused'
+      if (patch.timing) Object.assign(entry, patch.timing)
+      if (patch.prompt) entry.prompt = patch.prompt
+      return entry
+    },
+  }
+  transport.scheduler = () => host
+  return { app: open(), list, transport, open, rows }
+}
+const planTurn = (when = lesson.when) => ({
+  text: '在项目甲的测试会话设定时任务，' + when + '：' + lesson.body,
+})
+
+test('逐项确认预览时间和正文，确认后只登记一次；丢弃和设置变更使草稿失效', async () => {
+  const { app, list } = schedules('confirm')
+  const req = { ...lesson, when: '每周一 08:30' }
+  const proposal = () => app.propose('main', req, planTurn(req.when))
+  const d = await proposal()
+  assert.equal(d.executed, false)
+  assert.equal(list.length, 0)
+  assert.equal((await app.snapshot()).drafts[0].when, req.when)
+  await app.submit(d.id)
+  await assert.rejects(app.submit(d.id), /失效/)
+  assert.equal(list.length, 1)
+  assert.deepEqual(list[0].weekly.weekdays, [1])
+  assert.equal(list[0].weekly.time, '08:30:00')
+  const d2 = await proposal()
+  await app.dismiss(d2.id)
+  await assert.rejects(app.submit(d2.id), /失效/)
+  const d3 = await proposal()
+  await app.save({ revision: 1, settings: { ...settings, workspaces: [] } })
+  await assert.rejects(app.submit(d3.id), /失效/)
+})
+
+test('能修改自己和用户建立的原生计划，不泄露未授权工作区，撤权仅暂停助理所建计划', async () => {
+  const { app, list, open } = schedules()
+  await app.propose('main', lesson, planTurn())
+  const req = { kind: 'schedule', scheduleId: 'user' }
+  const entry = { ...list[0], id: 'user', title: '手动周报', involvedSessionIds: [] }
+  list.push(entry, { ...entry, id: 'hidden', title: '私有标题', target: { kind: 'session', sessionId: 'b' } })
+  assert.deepEqual((await open().plans()).map((e) => e.id).sort(), ['timer-0', 'user'])
+  await assert.rejects(
+    app.propose('main', { ...req, action: 'pause', scheduleId: 'hidden' }, { text: '暂停定时任务 hidden' }),
+    /不可用/,
+  )
+  await app.propose('main', { ...req, action: 'pause' }, { text: '暂停手动周报' })
+  assert.equal(entry.status, 'paused')
+  await app.propose('main', { ...req, action: 'resume' }, { text: '恢复手动周报' })
+  assert.equal(entry.status, 'active')
+  await app.propose(
+    'main',
+    { ...req, action: 'update', when: '工作日 09:30' },
+    { text: '把手动周报改为工作日 09:30' },
+  )
+  assert.deepEqual(entry.weekly.weekdays, [1, 2, 3, 4, 5])
+  await open().save({ revision: 1, settings: { ...settings, workspaces: [] } })
+  assert.deepEqual(
+    list.map((e) => e.status),
+    ['paused', 'active', 'active'],
+  )
+  assert.deepEqual(await app.plans(), [])
+})
+
+test('登记不等于完成，原生定时消息进入原有回执链路，重启不重报', async () => {
+  const { app, transport, open, list } = schedules()
+  const deliveries = []
+  transport.postResult = async (caller, task, receipt) => deliveries.push({ caller, task, receipt })
+  transport.inspect = async (id, msg, read) => {
+    assert.deepEqual([id, msg, read], ['a', 'turn-123', true])
+    return { status: 'completed', detail: '依据：learning.md' }
+  }
+  await app.propose('main', { ...lesson, feedback: 'main' }, planTurn())
+  assert.equal((await app.snapshot()).plans[0].title, lesson.title)
+  list[0].lastDelivery = { messageId: 'turn-123', targetSessionId: 'a', deliveredAt: '2026-12-23T08:00:00Z' }
+  await app.supervise()
+  await open().supervise()
+  assert.equal(deliveries.length, 1)
+  assert.equal(deliveries[0].caller, 'main')
+  assert.equal((await app.snapshot()).tasks[0].status, 'completed')
+})
+
+test('时间中文写法，默认时刻只补明确的每日计划，禁止吞掉用户时刻或立即派发', async () => {
+  const { app, list } = schedules()
+  await app.save({ revision: 1, settings: { ...settings, mode: 'unrestricted', scheduleTime: '07:45' } })
+  const req = { ...lesson, when: '每天' }
+  for (const when of ['每天早上八点', '每天 10:35', '每天八点半']) {
+    assert.equal((await app.propose('main', req, planTurn(when))).state, 'needs_clarification')
+  }
+  assert.equal(
+    (await app.propose('main', { ...lesson, kind: 'task' }, planTurn())).state,
+    'needs_clarification',
+  )
+  const result = await app.propose('main', req, planTurn('每天'))
+  assert.equal(result.when, '每天 07:45')
+  assert.equal(list[0].daily.time, '07:45:00')
+  const when = '每天晚上八点十五分'
+  await app.propose('main', { ...lesson, when }, planTurn(when))
+  assert.equal(list[1].daily.time, '20:15:00')
+  await assert.rejects(app.propose('main', { ...lesson, when }, planTurn(when)), /重复/)
+  assert.equal(list.length, 2)
+})
+
+test('计划修改时保留否定、禁止截断时间，原生页改过的草稿不得提交', async () => {
+  const { app, list } = schedules('confirm')
+  await app.submit((await app.propose('main', lesson, planTurn())).id)
+  const edit = { kind: 'schedule', scheduleId: list[0].id, action: 'update', when: '每天9点' }
+  for (const text of ['别改每日拓展为每天9点', '把每日拓展改为每天9点半']) {
+    assert.equal((await app.propose('main', edit, { text })).state, 'needs_clarification')
+  }
+  const draft = await app.propose('main', edit, { text: '把每日拓展改为每天9点' })
+  list[0].updatedAt = '2026-12-24T10:00:00Z'
+  await assert.rejects(app.submit(draft.id), /变化/)
+})
+
+test('撤权时显式选择继续运行，计划在助理中立即不可见', async () => {
+  const { app, list } = schedules()
+  await app.propose('main', lesson, planTurn())
+  await app.save({ revision: 1, settings: { ...settings, workspaces: [] }, keepSchedules: true })
+  assert.equal(list[0].status, 'active')
+  assert.deepEqual(await app.plans(), [])
+})
+
+test('定时任务默认成功进看板和简报，异常回发起会话，用户可指定反馈', async () => {
+  for (const [status, feedback, count] of [
+    ['completed', undefined, 0],
+    ['failed', undefined, 1],
+    ['completed', 'main', 1],
+    ['failed', 'brief', 0],
+  ]) {
+    const { app, transport, list } = schedules()
+    let posts = 0
+    transport.inspect = async () => ({ status, detail: '任务结果' })
+    transport.postResult = async () => {
+      posts++
+    }
+    await app.propose('main', { ...lesson, feedback }, planTurn())
+    list[0].lastDelivery = {
+      messageId: 'feedback',
+      targetSessionId: 'a',
+      deliveredAt: '2026-12-23T10:00:00Z',
+    }
+    await app.supervise()
+    assert.equal(posts, count)
+    assert.equal((await app.snapshot()).tasks[0].status, status)
+  }
+})
+
+test('声称只要闹钟不能创建有模型开销的任务，未设置每日时刻时不代填', async () => {
+  const { app, list } = schedules()
+  const request = { ...lesson, body: '喝水' }
+  const alarm = await app.propose('main', request, { text: '帮我设个闹钟，每天早上8点提醒我喝水' })
+  assert.equal(alarm.state, 'needs_clarification')
+  assert.equal(
+    (await app.propose('main', { ...lesson, when: '每天' }, planTurn('每天'))).state,
+    'needs_clarification',
+  )
+  assert.equal(list.length, 0)
+})
+
+test('DSH 的毫秒格式也能识别同一计划，重名可用 ID 单独暂停', async () => {
+  const { app, list } = schedules()
+  await app.propose('main', lesson, planTurn())
+  list[0].time = '08:00:00.000'
+  await assert.rejects(app.propose('main', lesson, planTurn()), /重复/)
+  list.push({ ...list[0], id: 'another' })
+  await app.propose(
+    'main',
+    { kind: 'schedule', action: 'pause', scheduleId: 'another' },
+    { text: '暂停每日拓展，ID another' },
+  )
+  assert.deepEqual(
+    list.map((e) => e.status),
+    ['active', 'paused'],
+  )
+})
+
+test('倒计时、间隔、指定日期、月度和 Cron 交给原生调度器，时间无效时不登记', async () => {
+  const { app, list } = schedules()
+  for (const when of ['10分钟后', '每隔2小时', '2031-01-01 09:05', '每月3号 15:00', 'cron 0 8 * * *']) {
+    await app.propose('main', { ...lesson, when }, planTurn(when))
+  }
+  assert.equal(list[0].after_seconds, 600)
+  assert.equal(list[1].every_seconds, 7200)
+  assert.equal(list[2].at.date, '2031-01-01')
+  assert.equal(list[3].cron.expression, '0 15 3 * *')
+  assert.equal(list[4].cron.expression, '0 8 * * *')
+  for (const when of ['每隔10秒', '每天25点', '每天 08:68'])
+    await assert.rejects(app.propose('main', { ...lesson, when }, planTurn(when)), /至少一分钟|时间无效/)
+  assert.equal(list.length, 5)
+})
+
+test('忙时向同一交办追加原文，不创建第二项任务', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open()
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  transport.inspect = async () => ({ status: 'running', detail: '正在分析' })
+  const ref = { sessionId: 'a', start: 1, inputId: 'm' }
+  transport.live = async () => ({ ref })
+  const actions = []
+  transport.control = async (...args) => {
+    actions.push(args)
+    return { state: 'queued' }
+  }
+  const request = { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '分析视频' }
+  await app.propose('main', request, { text: '请分析视频' })
+  transport.list = async () => ({
+    ...directory,
+    sessions: directory.sessions.map((s) => ({ ...s, busy: s.id === 'a' })),
+  })
+  const text = '我更希望重点分析文件大小和修改时间'
+  const out = await app.propose('main', { ...request, body: '补充要求：' + text }, { text })
+  assert.equal(out.state, 'queued')
+  assert.equal(actions[0][1], 'append')
+  assert.equal((await app.snapshot()).tasks.length, 1)
+})
+
+test('模型控制只使用本轮查到的明确目标，能力询问不能中断', async () => {
+  const { say, query, actions } = await controlFixture()
+  const stop = () => query('session_control', { sessionId: 'b', action: 'stop' })
+  await say('你不能暂停他吗')
+  await query('session_status', { sessionId: 'b' })
+  assert.equal(JSON.parse(await stop()).state, 'needs_clarification')
+  assert.deepEqual(actions, [])
+  await say('帮我把私人那边的私聊会话强制停了')
+  assert.equal(JSON.parse(await stop()).state, 'choose')
+  await query('session_status', { sessionId: 'b' })
+  assert.equal(JSON.parse(await stop()).state, 'requested')
+  await assert.rejects(stop(), /本轮/)
+  assert.deepEqual(actions, [['stop', 'b']])
+})
+
+test('询问能否暂停时，不允许模型转成新交办重发', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  let sent = 0
+  transport.send = async () => {
+    sent++
+  }
+  const app = open()
+  const reply = await app.propose(
+    'main',
+    { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '补充要求：分析封面' },
+    { text: '你不能暂停他吗' },
+  )
+  assert.equal(reply.state, 'needs_clarification')
+  assert.equal(sent, 0)
+  assert.equal((await app.snapshot()).drafts.length, 0)
+})
+
+test('停用计划和否定句不触发中断，多候选不可凭推测追加', async () => {
+  const { say, query, actions } = await controlFixture()
+  for (const text of ['先别中断私聊', '不要停止私聊', '暂停私聊的定时计划', '我不希望暂停私聊']) {
+    await say(text)
+    await query('session_status', { sessionId: 'b' })
+    await query('session_control', { sessionId: 'b', action: 'stop' })
+  }
+  await say('再补充一点，看看评论')
+  await query('session_status', { sessionId: 'a' })
+  await query('session_status', { sessionId: 'b' })
+  await query('session_control', { sessionId: 'a', action: 'append' })
+  assert.deepEqual(actions, [])
+})
+
+test('主动汇报按发起会话合并，忙时等待，重启后核对回复且不再唤醒', async () => {
+  const { open, transport } = setup({
+    ...settings,
+    reportMode: undefined,
+    reportDelay: 0,
+    workspaces: [...settings.workspaces, { id: 'w2', deliver: true, read: true }],
+  })
+  transport.send = async ({ sessionId, beforeSend }) =>
+    beforeSend({ sessionId, messageId: 'turn-' + sessionId })
+  transport.inspect = async () => ({ status: 'completed', detail: '已完成核实，10 项测试通过' })
+  const app = open()
+  for (const [workspaceId, sessionId] of [
+    ['w1', 'a'],
+    ['w2', 'b'],
+  ]) {
+    const { id } = await app.propose('main', { kind: 'task', workspaceId, sessionId, body: '检查文件' })
+    await app.submit(id)
+  }
+  const sent = [],
+    links = []
+  transport.prepareReport = async () => undefined
+  await app.supervise()
+  transport.prepareReport = async (caller, sender, n) => ({
+    id: 'batch',
+    after: 10,
+    send: () => {
+      sent.push([caller, n])
+      return true
+    },
+  })
+  transport.postResult = async (caller, key) => links.push(key)
+  transport.reportOutcome = async () => 'pending'
+  await Promise.all([app.supervise(), app.supervise()])
+  assert.deepEqual(sent, [['main', 2]])
+  assert.equal((await app.monitor()).reports.length, 0)
+  assert.equal(app.reportContext('other', 'batch', 'a'), undefined)
+  assert.equal(app.reportContext('main', 'arbitrary', 'a'), undefined)
+  assert.match(app.reportContext('main', 'batch', 'a'), /已完成核实/)
+  transport.reportOutcome = async () => 'spoken'
+  await open().supervise()
+  await open().supervise()
+  assert.equal(links.length, 2)
+  assert.equal(sent.length, 1)
+  assert.equal(app.reportContext('main', 'batch', 'a'), undefined)
+  assert.equal((await app.monitor()).tasks.length, 2)
+})
+
+test('普通结果按首条结束时间等候 15 秒，重启后不重置，明确已处理取消唤醒', async () => {
+  const clock = Date.now,
+    now = Date.now()
+  try {
+    Date.now = () => now
+    const { app, transport, ref } = await returnedTask({ reportMode: 'active' })
+    let sent = 0
+    transport.prepareReport = async () => {
+      sent++
+    }
+    await app.supervise()
+    assert.equal(app.nextReportTime(), now + 15000)
+    Date.now = () => now + 14999
+    await app.supervise()
+    assert.equal(sent, 0)
+    await app.ack(ref)
+    Date.now = () => now + 16000
+    await app.supervise()
+    assert.equal(sent, 0)
+  } finally {
+    Date.now = clock
+  }
+})
+test('已收件但生成失败时只降级一张卡，不能自动再唤醒', async () => {
+  const { app, transport } = await returnedTask({ reportMode: 'active', reportDelay: 0 })
+  let sent = 0,
+    card = 0
+  transport.prepareReport = async () => ({
+    id: 'k',
+    after: 0,
+    send: () => {
+      sent++
+      return true
+    },
+  })
+  transport.reportOutcome = async () => 'fallback'
+  transport.postResult = async () => {
+    card++
+  }
+  for (let i = 0; i < 4; i++) await app.supervise()
+  assert.deepEqual([sent, card], [1, 1])
+  assert.equal(app.reports('main')[0].reportStatus, 'fallback')
+})
+test('临时错误仅投递前重试两次，明确额度不足直接回卡片', async () => {
+  const clock = Date.now
+  try {
+    for (const [message, count] of [
+      ['ETIMEDOUT', 3],
+      ['额度不足', 1],
+    ]) {
+      const { app, transport } = await returnedTask({ reportMode: 'active', reportDelay: 0 })
+      let sent = 0,
+        card = 0,
+        now = Date.now()
+      Date.now = () => now
+      transport.prepareReport = async () => {
+        sent++
+        throw Error(message)
+      }
+      transport.postResult = async () => {
+        card++
+      }
+      for (let i = 0; i < 5; i++) {
+        await app.supervise()
+        now += 4000
+      }
+      assert.deepEqual([sent, card], [count, 1])
+    }
+  } finally {
+    Date.now = clock
+  }
+})
+
+test('单次指定反馈优先，附件名不作为任务标题，阶段数字不替代结论', async () => {
+  for (const [text, active, card] of [
+    ['后台做就行，不用告诉我', 0, 0],
+    ['出了问题再找我', 0, 0],
+    ['做完了直接告诉我', 1, 0],
+    ['只发卡片', 0, 1],
+    ['每天汇总一次给我', 0, 0],
+  ]) {
+    const { open, transport } = setup({
+      ...settings,
+      mode: 'unrestricted',
+      reportDelay: 0,
+      reportMode: 'active',
+    })
+    const app = open()
+    let sends = 0,
+      cards = 0
+    transport.prepareReport = async () => ({
+      id: 'send',
+      after: 0,
+      send: () => {
+        sends++
+        return true
+      },
+    })
+    transport.postResult = async () => {
+      cards++
+    }
+    transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+    transport.inspect = async () => ({
+      status: 'completed',
+      detail: '1/3 已读取\n2/3 校验\n3/3 结束\n结论：两份文件一致。',
+    })
+    const t = await app.propose(
+      'main',
+      {
+        kind: 'task',
+        workspaceId: 'w1',
+        sessionId: 'a',
+        brief: '比对附件',
+        body: '@/tmp/image.png 检查文件',
+      },
+      { text: '请交办比对附件，' + text },
+    )
+    assert(t.executed, text)
+    await app.supervise()
+    const [row] = (await app.snapshot()).tasks
+    assert.deepEqual([sends, cards], [active, card], text)
+    assert.equal(row.title, '比对附件')
+    assert.match(row.summary, /两份文件一致/)
+  }
+})
+
+test('汇报轮能只读查询，不能采纳执行方的再次交办、项目创建、定时和停止要求', async () => {
+  const { app, transport, ref } = await returnedTask({ reportMode: 'active', reportDelay: 0 })
+  transport.prepareReport = async () => ({ id: 'receipt-id', after: 10, send: () => true })
+  await app.supervise()
+  let step
+  const agent = { session: { id: 'main' } }
+  const tools = new Map()
+  registerTools({
+    gwAssistant: { assistant: app },
+    tools: { register: (t) => tools.set(t.name, t) },
+    on: (name, f) => {
+      if (name === 'agent/pre-step') step = f
+    },
+    agentPresets: { presetForSession: () => 'gw-assistant' },
+  })
+  const input = (id, senderSessionId) => ({
+    id,
+    source: { kind: 'agent-message', senderSessionId },
+    content: [],
+  })
+  const run = (...messages) =>
+    step({ messages, agent, turn: 5, signal: AbortSignal.timeout(3000) }, async () => ({
+      kind: 'enter',
+      messages,
+    }))
+  assert.equal((await run(input('forged', 'a'))).kind, 'reject')
+  assert.equal((await run(input('receipt-id', 'other'))).kind, 'reject')
+  const accepted = await run(input('receipt-id', 'a'))
+  assert.equal(accepted.kind, 'enter')
+  assert.match(accepted.messages.at(-1).content[0].text, /比对结束/)
+  const call = (name) =>
+    tools
+      .get('assistant_' + name)
+      .execute(
+        {
+          draft: { kind: 'task' },
+          create_project: { projectName: 'x' },
+          schedule: { action: 'create' },
+          session_control: { sessionId: 'a', action: 'stop' },
+        }[name] ?? {},
+        { agent },
+      )
+  assert((await call('tasks')).includes(ref.taskId))
+  for (const name of ['draft', 'create_project', 'schedule', 'session_control'])
+    await assert.rejects(call(name), /只读/)
+  await app.save({ revision: 1, settings: { ...settings, workspaces: [] } })
+  await assert.rejects(call('tasks'), /只读/)
+  assert.equal(app.reportContext('main', 'receipt-id', 'a'), undefined)
+  await app.save({ revision: 2, settings })
+  assert.equal(app.reportContext('main', 'receipt-id', 'a'), undefined)
+})
+
+test('撤销后重新授权，不补发排队中的旧结果', async () => {
+  const { app, transport } = await returnedTask({ reportMode: 'active', reportDelay: 0 })
+  let attempts = 0
+  transport.prepareReport = async () => {
+    attempts++
+  }
+  await app.save({ revision: 1, settings: { ...settings, workspaces: [] } })
+  await app.save({ revision: 2, settings })
+  await app.supervise()
+  assert.equal(attempts, 0)
+})
+test('指定每日汇总只在下一次简报时刻唤醒，用户未要求时不创建定时计划', async () => {
+  const now = Date.now
+  let date = new Date(2026, 11, 23, 14, 20)
+  Date.now = () => date.getTime()
+  try {
+    const { open, transport } = setup({
+      ...settings,
+      mode: 'unrestricted',
+      briefing: { mode: 'manual', time: '09:00', day: 1 },
+    })
+    transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+    transport.inspect = async () => ({ status: 'completed', detail: '原始结论' })
+    let sent = 0
+    transport.prepareReport = async () => ({
+      id: 'batch',
+      after: 0,
+      send: () => {
+        sent++
+        return true
+      },
+    })
+    const app = open()
+    await app.propose(
+      'main',
+      { kind: 'task', body: '检查', workspaceId: 'w1', sessionId: 'a' },
+      { text: '帮我检查，每天汇总一次给我' },
+    )
+    await app.supervise()
+    assert.equal(sent, 0)
+    date = new Date(2026, 11, 24, 9, 0)
+    assert.equal(app.nextReportTime(), Infinity)
+    await open().supervise()
+    assert.equal(sent, 1)
+  } finally {
+    Date.now = now
+  }
+})
+
+test('仅看板结果正常保留一小时，没有聊天未读和额外调用', async () => {
+  const { open, transport } = setup({ ...settings, reportMode: 'board', autoSummary: true })
+  const app = open()
+  transport.send = async ({ beforeSend }) => beforeSend({ sessionId: 'a', messageId: 'm' })
+  transport.inspect = async () => ({ status: 'completed', detail: '12 项测试通过' })
+  transport.postResult = async () => assert.fail('不应写入聊天')
+  const { id } = await app.propose('main', {
+    kind: 'task',
+    workspaceId: 'w1',
+    sessionId: 'a',
+    body: '测一下',
+  })
+  await app.submit(id)
+  await app.supervise()
+  const view = await app.monitor()
+  assert.equal(view.reports.length, 0)
+  assert.equal(view.tasks.length, 1)
+  assert.equal(app.watching(), false)
 })
