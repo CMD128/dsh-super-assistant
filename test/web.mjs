@@ -757,7 +757,23 @@ try {
   const pending = await snapshot()
   assert.equal(pending.drafts.length, 1)
   assert.deepEqual(ordinary(pending), ordinary(before))
+  await rpc('gwAssistant/save', { settings: pending.settings, revision: pending.revision })
+  await page.reload()
+  await page.getByText('工作区', { exact: true }).first().waitFor()
+  assert.equal((await snapshot()).drafts[0].id, pending.drafts[0].id)
+  await start()
+  const resumed = await snapshot()
+  assert.deepEqual(
+    resumed.drafts.map((d) => [d.id, d.body]),
+    [[pending.drafts[0].id, body]],
+  )
+  assert.deepEqual(ordinary(resumed), ordinary(before))
+  await workbench()
+  await page.locator('.gw-nav').getByText('任务', { exact: true }).click()
+  await page.locator('.gw-draft').getByText(body, { exact: true }).waitFor()
   await rpc('gwAssistant/dismiss', { draftId: pending.drafts[0].id })
+  assert.equal((await snapshot()).drafts.length, 0)
+  console.log('PASS 保存设置、重载网页和重启宿主后待确认交办仍可见，未自动执行')
   console.log('PASS 只读工作区拒绝新会话，未满足自动执行条件时只生成草稿')
 
   const receipt = await queryTool(
@@ -1076,7 +1092,7 @@ try {
   assert.equal(received().length, 1)
   console.log('PASS 无限制模式只读查询部署现状，无需点确认，目标收到完整限制')
   await until(async () => !(await rpc('session/state', { sessionId: target })).running, '只读核查结束')
-  const demoMessage = '模拟部署演练，仅回复收到'
+  const demoMessage = '模拟部署演练，应该就不用重复登录了吧？仅回复收到'
   model.commands.push({
     marker: '模拟部署演练',
     tool: 'assistant_draft',

@@ -1583,7 +1583,7 @@ function factory(require: (id: 'react') => typeof React) {
                   'p',
                   null,
                   value.mode === 'unrestricted'
-                    ? '助理可在授权范围内选择会话、整理并发送消息、交办、补充要求和新建项目。部署、重启等指令也会直接发送，目标会话可能立即执行并消耗额度。敏感记忆写入和删除笔记仍需确认。DSH 工具权限保持不变。'
+                    ? '授权范围内的消息和交办直接发送。说「只起草」或「先别发」可留稿。助理也可补充要求和新建项目。部署、重启等指令也会直接发送，目标会话可能立即执行并消耗额度。敏感记忆写入和删除笔记仍需确认。DSH 工具权限保持不变。'
                     : value.mode === 'assistant'
                       ? '普通偏好、明确的原话交办和已授权的新项目可直接执行。删除、敏感内容或目标不清时保留草稿。'
                       : '新建项目、写记忆、发送消息和交办都需要在「任务」页确认。',
@@ -2085,7 +2085,7 @@ function factory(require: (id: 'react') => typeof React) {
                       '撤权后保留 ' + revokedPlans.length + ' 个助理计划运行（默认暂停，手动计划不变）',
                     ),
                   snap.drafts.length > 0 &&
-                    h('p', null, '保存后，当前 ', snap.drafts.length, ' 份待确认草稿会失效。'),
+                    h('p', null, '保存会保留仍有管理权限且目标有效的消息和交办草稿。其他草稿会失效。'),
                   h(
                     'div',
                     { className: 'gw-actions' },

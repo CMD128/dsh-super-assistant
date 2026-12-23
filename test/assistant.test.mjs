@@ -215,6 +215,7 @@ test('A4 目标在最后一次检查时变忙，撤回待发记录并保留原�
   const snap = await app.snapshot()
   assert.equal(snap.tasks.length, 0)
   assert.equal(snap.drafts[0].id, id)
+  assert.equal((await open().snapshot()).drafts[0].id, id)
 })
 
 test('A5 投递后回执丢失只核对，不重发', async () => {
@@ -236,6 +237,7 @@ test('A5 投递后回执丢失只核对，不重发', async () => {
   }
   await assert.rejects(app.submit(id), /丢失/)
   await assert.rejects(app.submit(id), /失效/)
+  assert.deepEqual((await open().snapshot()).drafts, [])
   assert.equal((await open().tasks())[0].status, 'review')
   assert.equal(sent, 1)
 })
@@ -2413,4 +2415,154 @@ test('新会话的空目标和实际会话 ID 共用本轮防重复记录', asyn
   assert.equal(created.sessionId, 'a')
   await assert.rejects(app.propose('main', a, turn), /本轮已执行/)
   assert.deepEqual(sent, ['a'])
+})
+
+test('直发回归：第二项提到不用反复登录，两项均直接送达一次', async () => {
+  const { app, sent, a, b } = multiWorkspace()
+  const turn = { text: '让甲排查配置，同时让乙调研浏览器，保持同一个浏览器应该就不用多次登录了吧？' }
+  const results = await Promise.all([
+    app.propose('main', { ...a, body: '排查配置' }, turn),
+    app.propose('main', { ...b, body: '调研浏览器能否不用多次登录' }, turn),
+  ])
+  assert.deepEqual(
+    results.map((r) => r.state),
+    ['tracking', 'tracking'],
+  )
+  assert.deepEqual(sent.sort(), ['a', 'b'])
+  assert.deepEqual((await app.snapshot()).drafts, [])
+})
+
+test('直发回归：无限制模式直接交办含执行限制的任务', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open()
+  const body = '如果检查失败就汇报，不要改代码'
+  transport.send = async ({ onDispatch }) => {
+    onDispatch()
+    return { sessionId: 'a', messageId: 'm' }
+  }
+  const result = await app.propose(
+    'main',
+    { kind: 'task', workspaceId: 'w1', sessionId: 'a', body },
+    { text: '交给测试，' + body },
+  )
+  assert.equal(result.executed, true)
+  assert.equal((await app.snapshot()).drafts.length, 0)
+})
+
+for (const action of ['保存', '重启']) {
+  test('草稿回归：' + action + '后两份待确认交办仍在', async () => {
+    const { open } = setup(settings)
+    const app = open()
+    for (const body of ['检查网页', '核对报告']) {
+      await app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body })
+    }
+    assert.equal((await app.snapshot()).drafts.length, 2)
+    if (action === '保存') await app.save({ settings, revision: 1 })
+    const after = action === '保存' ? app : open()
+    assert.equal((await after.snapshot()).drafts.length, 2)
+  })
+}
+
+test('草稿回归：切至无限制模式不会补发，重新打开后可确认、丢弃各一份', async () => {
+  const { open, transport } = setup(settings)
+  const app = open()
+  const base = { workspaceId: 'w1', sessionId: 'a' }
+  const task = await app.propose('main', { ...base, kind: 'task', body: '测试' })
+  const message = await app.propose('main', { ...base, kind: 'message', body: '询问' })
+  const sent = []
+  transport.send = async ({ message, beforeSend, onDispatch }) => {
+    const ref = { sessionId: 'a', messageId: 'm' }
+    await beforeSend(ref)
+    onDispatch()
+    sent.push(message)
+    return ref
+  }
+  await app.save({ settings: { ...settings, mode: 'unrestricted' }, revision: 1 })
+  assert.equal((await open().monitor()).drafts, 2)
+  assert.deepEqual(sent, [])
+  await open().dismiss(task.id)
+  await open().submit(message.id)
+  assert.deepEqual(sent, ['询问'])
+  assert.deepEqual((await open().snapshot()).drafts, [])
+  await assert.rejects(open().submit(message.id), /失效/)
+})
+
+test('草稿回归：仅清理撤权目标，恢复管理权限不会复活旧稿', async () => {
+  const both = { ...settings, workspaces: [...settings.workspaces, { id: 'w2', read: true, deliver: true }] }
+  const { open } = setup(both)
+  const app = open()
+  const kept = await app.propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '保留' })
+  const removed = await app.propose('main', { kind: 'task', workspaceId: 'w2', sessionId: 'b', body: '移除' })
+  await app.save({ settings, revision: 1 })
+  await open().save({ settings: both, revision: 2 })
+  assert.deepEqual(
+    (await open().snapshot()).drafts.map((d) => d.id),
+    [kept.id],
+  )
+  await assert.rejects(open().submit(removed.id), /失效/)
+})
+
+test('草稿回归：单次消息在入队前受阻保留原稿，入队后丢回执不能重复确认', async () => {
+  const { open, transport } = setup(settings)
+  const { id } = await open().propose('main', {
+    kind: 'message',
+    workspaceId: 'w1',
+    sessionId: 'a',
+    body: '检查',
+  })
+  for (const sent of [false, true]) {
+    transport.send = async ({ beforeSend, onDispatch }) => {
+      await beforeSend({ sessionId: 'a', messageId: 'm' })
+      if (sent) onDispatch()
+      throw Error(sent ? '丢回执' : '目标忙')
+    }
+    await assert.rejects(open().submit(id), sent ? /丢回执/ : /目标忙/)
+    assert.equal((await open().snapshot()).drafts.length, sent ? 0 : 1)
+  }
+})
+
+test('直发回归：明确暂停投递与给执行者的限制分开处理', async () => {
+  const { app, sent, a } = multiWorkspace()
+  const request = { ...a, body: '检查测试环境，不要执行部署脚本' }
+  for (const text of ['先别发任务', '不要发任何消息', '暂时不要给他发', '只起草，不交办']) {
+    const result = await app.propose('main', request, { text })
+    assert.equal(result.executed, false, text)
+    await app.dismiss(result.id)
+  }
+  const result = await app.propose('main', request, { text: '交给测试，' + request.body })
+  assert.equal(result.executed, true)
+  assert.deepEqual(sent, ['a'])
+})
+
+test('草稿回归：同工作区给两个目标的相同要求分别保留', async () => {
+  const { open } = setup(settings)
+  const app = open()
+  const request = { kind: 'task', workspaceId: 'w1', body: '检查数据' }
+  const old = await app.propose('main', { ...request, sessionId: 'a' })
+  const fresh = await app.propose('main', { ...request, sessionId: '' })
+  assert.deepEqual(
+    (await open().snapshot()).drafts.map((d) => d.id),
+    [old.id, fresh.id],
+  )
+})
+
+test('草稿回归：重提交遇忙保留原稿，成功时原位转成任务', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open()
+  const request = { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '核对数据' }
+  const draft = await app.propose('main', request, { text: '先起草，核对数据' })
+  const send = () => app.propose('main', request, { text: '交给甲核对数据' })
+  transport.send = async () => {
+    throw Error('忙')
+  }
+  await assert.rejects(send(), /忙/)
+  assert.equal((await open().snapshot()).drafts[0]?.id, draft.id)
+  transport.send = async ({ beforeSend, onDispatch }) => {
+    const ref = { sessionId: 'a', messageId: 'm' }
+    await beforeSend(ref)
+    onDispatch()
+    return ref
+  }
+  assert.equal((await send()).taskId, draft.id)
+  assert.deepEqual((await open().snapshot()).drafts, [])
 })

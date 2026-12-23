@@ -60,8 +60,26 @@ const settingsSchema = z.object({
   workspaces: z.array(z.object({ id, deliver: z.boolean(), read: z.boolean().optional() })),
 })
 const revision = z.number().int().nonnegative()
+const deliveryProposal = z.object({
+  kind: z.enum(['message', 'task']),
+  workspaceId: id,
+  sessionId: z.string(),
+  body: id.max(6000),
+  replaceId: id.optional(),
+  brief: z.string().optional(),
+})
 export const recordSchema = z.discriminatedUnion('kind', [
   briefingRecord,
+  z.object({
+    kind: z.literal('deliveryDraft'),
+    draft: deliveryProposal.extend({
+      id,
+      callerId: id,
+      target: id,
+      title: z.string(),
+      reportMode: taskReportMode.optional(),
+    }),
+  }),
   z.object({
     kind: z.literal('automation'),
     id,
@@ -139,14 +157,7 @@ type Transport = Partial<Pick<Delivery, 'scheduler'>> &
   >
 const proposal = z.discriminatedUnion('kind', [
   scheduleProposal,
-  z.object({
-    kind: z.enum(['message', 'task']),
-    workspaceId: id,
-    sessionId: z.string(),
-    body: id.max(6000),
-    replaceId: id.optional(),
-    brief: z.string().optional(),
-  }),
+  deliveryProposal,
   z.object({
     kind: z.literal('write'),
     source: id,
@@ -213,11 +224,15 @@ function allowsDelegation(draft: Draft, text: string) {
       instruction = text.slice(0, literal.index) + text.slice(literal.index + literal[0].length)
     }
   }
-  // These are constraints on the recipient, not a request to withhold the message.
-  if ((draft.kind === 'message' || draft.kind === 'task') && draft.body.includes('只读')) {
-    instruction = instruction.replace(/不要(?:部署|重启服务)(?=$|[，,、。；;！？?!\n])/gu, (clause) =>
-      draft.body.includes(clause) ? '' : clause,
-    )
+  // A delivery is already scoped to an owner turn and an authorized destination.
+  // Only withhold it for a draft, a routing question or an explicit hold on sending.
+  if (draft.kind === 'message' || draft.kind === 'task') {
+    const draftOnly =
+      /^(?:请)?(?:草稿|起草)|(?:先|只|仅)(?:帮我)?(?:起草|拟稿|写草稿|生成草稿|确认)|draft only/iu
+    const hold =
+      /(?:不要|不得|不用|不必|不需要|暂不|先不|不|(?<!分)别)(?:直接|马上|现在|再)?(?:给[^，,。！？?!\s]{1,20})?(?:发(?:送|给|出|任务|消息|任何|$|[，,。！？?!\s])|交办|投递|派发|下发|执行(?:任务|$|[，,。！？?!\s]))|(?:do not|don't) (?:send|dispatch)/iu
+    const consult = /^(?:请)?别记下来|[仅只](?:讨论|咨询)|你会怎么|发给哪(?:个)?会话/u
+    return !draftOnly.test(instruction) && !hold.test(instruction) && !consult.test(instruction)
   }
   return !/起草|草稿|先确认|不要|不得|不用|不必|不需要|不发送|不交办|(?<!分)别发|(?<!分)别交办|别建|别记|别动|暂不|先不|先别|只说|只问问|假设|如果|会怎么|发给哪|怎么做[？?]|[仅只](讨论|咨询)|不执行|别执行|do not|don't|draft only/i.test(
     instruction,
@@ -455,7 +470,16 @@ export class Assistant {
       this.attempted = ''
       if (!this.cachedBrief() && this.store.get('briefing')) await this.store.delete('briefing')
       this.guards.clear()
-      this.drafts.clear()
+      this.transient.clear()
+      for (const [key, row] of this.store.entries()) {
+        if (row.kind !== 'deliveryDraft') continue
+        const { workspaceId, sessionId } = row.draft
+        if (
+          !settings.workspaces.some((w) => w.id === workspaceId && w.deliver) ||
+          !visible({ workspaceId, sessionId })
+        )
+          await this.store.delete(key)
+      }
     } finally {
       this.saving = false
     }
@@ -487,7 +511,28 @@ export class Assistant {
 
   private dispatching = new Set<string>()
   private submitting = new Set<string>()
-  private drafts = new Map<string, Draft>()
+  // Only messages and tasks survive a restart. Notes, plans and project creation
+  // rely on a specific configuration and stay in memory.
+  private transient = new Map<string, Draft>()
+
+  private pendingDrafts() {
+    const drafts = new Map(this.transient)
+    const { revision, settings } = this.config()
+    for (const [key, row] of this.store.entries()) {
+      if (
+        row.kind === 'deliveryDraft' &&
+        settings.workspaces.some((w) => w.id === row.draft.workspaceId && w.deliver)
+      )
+        drafts.set(key, { ...row.draft, revision })
+    }
+    return drafts
+  }
+
+  private async removeDraft(key: string) {
+    if (this.store.get(key)?.kind === 'deliveryDraft') await this.store.delete(key)
+    this.transient.delete(key)
+  }
+
   async directory(includePresets = false, cached?: Awaited<ReturnType<Transport['list']>>) {
     const all = cached ?? (await this.transport.list())
     const presets =
@@ -1098,7 +1143,7 @@ export class Assistant {
       if (workspaces.some((w) => w.name === draft.projectName)) throw Error('同名工作区已存在')
       const path = makeDirectory(draft.parentDir ?? project.root, draft.projectName)
       progress = '已创建目录，工作区登记待核对'
-      this.drafts.delete(draft.id)
+      this.transient.delete(draft.id)
       const workspaceId = await this.transport.register(path, draft.projectName)
       progress = '已登记工作区，助理权限待核对'
       if (
@@ -1114,7 +1159,7 @@ export class Assistant {
         settings: { ...settings, workspaces: [...settings.workspaces, grant] },
       })
       // Only a new grant was appended. Existing draft targets and authorizations are unchanged.
-      for (const other of this.drafts.values()) {
+      for (const other of this.transient.values()) {
         if (other.revision === revision) other.revision++
       }
       progress = '已登记并授权工作区，首个会话待核对'
@@ -1139,7 +1184,7 @@ export class Assistant {
           brief: draft.brief,
           title: draft.body.slice(0, 64),
         }
-        this.drafts.set(task.id, task)
+        this.transient.set(task.id, task)
         this.submitting.delete(task.id)
         const ref = await this.dispatch(task)
         return { workspaceId, sessionId, taskId: task.id, messageId: ref.messageId }
@@ -1155,7 +1200,7 @@ export class Assistant {
   }
 
   private soleDraft(callerId: string) {
-    const drafts = [...this.drafts.values()].filter((d) => d.callerId === callerId)
+    const drafts = [...this.pendingDrafts().values()].filter((d) => d.callerId === callerId)
     return drafts.length === 1 ? drafts[0] : undefined
   }
 
@@ -1296,7 +1341,7 @@ export class Assistant {
     if (named.length && (named.length !== 1 || named[0].entry.id !== entry.id))
       return { executed: false, state: 'needs_clarification', notice: '目标计划不唯一，请指定计划 ID' }
     turn.consumed = true
-    this.drafts.set(draft.id, draft)
+    this.transient.set(draft.id, draft)
     if (
       named.length &&
       (settings.mode === 'unrestricted' ||
@@ -1306,7 +1351,7 @@ export class Assistant {
       try {
         return await this.submitPlan(draft)
       } finally {
-        this.drafts.delete(draft.id)
+        this.transient.delete(draft.id)
       }
     }
     return {
@@ -1345,7 +1390,7 @@ export class Assistant {
           this.config().revision !== draft.revision
         )
           throw Error('计划或授权已变化，请重新查询')
-        this.drafts.delete(draft.id)
+        this.transient.delete(draft.id)
         const args = { id: row.entry.id, expectedUpdatedAt: edit.version }
         const result = await host.edit(
           edit.action === 'delete'
@@ -1377,7 +1422,7 @@ export class Assistant {
       if (
         (await this.planTarget(workspaceId, sessionId)) !== target ||
         this.config().revision !== draft.revision ||
-        !this.drafts.has(draft.id)
+        !this.transient.has(draft.id)
       )
         throw Error('定时目标或授权已变化，请重新提出')
       const timing = timingOf(when)
@@ -1400,7 +1445,7 @@ export class Assistant {
       )
         throw Error('已有同内容的计划，请查询后修改，未重复创建')
       const actor = callerId as SessionId
-      this.drafts.delete(draft.id)
+      this.transient.delete(draft.id)
       const entry = await host.create(
         {
           title,
@@ -1512,7 +1557,7 @@ export class Assistant {
       const draft = { ...request, ...base, target }
       if (turn.consumed || this.config().revision !== base.revision) throw Error('本轮已执行或授权已变化')
       turn.consumed = true
-      this.drafts.set(draft.id, draft)
+      this.transient.set(draft.id, draft)
       const automatic =
         config.settings.mode === 'unrestricted' ||
         (config.settings.mode === 'assistant' && !sensitive.test(turn.text + request.title))
@@ -1526,7 +1571,7 @@ export class Assistant {
         try {
           return await this.submitPlan(draft)
         } finally {
-          this.drafts.delete(draft.id)
+          this.transient.delete(draft.id)
         }
       }
       return {
@@ -1596,11 +1641,12 @@ export class Assistant {
       if (config.revision !== this.config().revision) throw Error('权限已变化')
       if (request.kind === 'task') {
         const previous = request.replaceId
-          ? this.drafts.get(request.replaceId)
-          : [...this.drafts.values()].find(
+          ? this.pendingDrafts().get(request.replaceId)
+          : [...this.pendingDrafts().values()].find(
               (d) =>
                 d.kind === 'task' &&
                 d.workspaceId === request.workspaceId &&
+                d.sessionId === request.sessionId &&
                 d.callerId === callerId &&
                 d.body === request.body,
             )
@@ -1668,7 +1714,6 @@ export class Assistant {
         return { ...result, taskId: current.id }
       }
     }
-    if (replacedId) this.drafts.delete(replacedId)
     const raw = turn?.text.trim() ?? ''
     const instruction = draft.reportMode === 'board' ? withoutQuietRequest(raw) : raw
     const delegated = unrestricted && !needsReview && allowsDelegation(draft, instruction)
@@ -1732,7 +1777,9 @@ export class Assistant {
       }
       let ref
       if (draft.kind === 'task' || draft.kind === 'message') {
-        ref = await this.dispatch(draft, { automatic: true })
+        // Accepting an existing draft keeps it available until the send is registered.
+        if (replacedId) draft.id = replacedId
+        ref = await this.dispatch(draft, { automatic: !replacedId })
         if (slot && !slot.sessionId) slot.createdId = ref.sessionId
         if (draft.kind === 'task') {
           if (slot) slot.taskId = draft.id
@@ -1740,7 +1787,7 @@ export class Assistant {
         }
       }
       if (draft.kind === 'write') {
-        this.drafts.set(draft.id, draft)
+        this.transient.set(draft.id, draft)
         await this.submit(draft.id)
       }
       return {
@@ -1760,13 +1807,17 @@ export class Assistant {
               : '已提交单次消息，尚未核对回复',
       }
     }
-    this.drafts.set(draft.id, draft)
+    if (draft.kind === 'task' || draft.kind === 'message') {
+      if (this.saving || this.config().revision !== draft.revision) throw Error('权限已变化')
+      await this.store.put(draft.id, { kind: 'deliveryDraft', draft })
+      if (replacedId) await this.removeDraft(replacedId)
+    } else this.transient.set(draft.id, draft)
     const canFollowUp =
       config.settings.mode === 'unrestricted' &&
       turn &&
       (draft.kind === 'task' || draft.kind === 'message') &&
       draft.sessionId &&
-      this.soleDraft(callerId) === draft &&
+      this.soleDraft(callerId)?.id === draft.id &&
       turn.text.includes(draft.body)
     if (canFollowUp) turn.pendingDelivery = draft.id
     return {
@@ -1784,12 +1835,12 @@ export class Assistant {
 
   async dismiss(key: string) {
     if (this.submitting.has(key)) throw Error('正在提交，请先核对处理结果')
-    this.drafts.delete(key)
+    await this.removeDraft(key)
     return this.snapshot()
   }
 
   async submit(key: string) {
-    const draft = this.drafts.get(key)
+    const draft = this.pendingDrafts().get(key)
     if (!draft) throw Error('草稿已失效，请刷新')
     if (draft.kind === 'project') {
       await this.launch(draft)
@@ -1802,7 +1853,7 @@ export class Assistant {
       if (draft.kind === 'write')
         this.memory.write(settings.sources, draft.source, draft.title, draft.body, draft.noteId)
       else this.memory.forget(settings.sources, draft.noteId)
-      this.drafts.delete(key)
+      this.transient.delete(key)
       return this.snapshot()
     }
     if (draft.kind === 'schedule') {
@@ -1823,7 +1874,7 @@ export class Assistant {
     if (
       target !== draft.target ||
       this.config().revision !== draft.revision ||
-      (!automatic && !this.drafts.has(key))
+      (!automatic && !this.pendingDrafts().has(key))
     )
       throw Error('授权或目标已变化，请重新提出')
     if (this.submitting.has(key)) throw Error('正在提交，请勿重复确认')
@@ -1831,7 +1882,7 @@ export class Assistant {
     const lock = JSON.stringify([workspaceId, parallel ? sessionId : ''])
     const overlaps = (id: string) => !parallel || id === sessionId
     if (this.dispatching.has(lock)) {
-      this.drafts.delete(key)
+      await this.removeDraft(key)
       throw Error('该工作区正在投递，本次冲突请求已作废，请先核对任务清单')
     }
     this.dispatching.add(lock)
@@ -1839,7 +1890,10 @@ export class Assistant {
     const track = draft.kind === 'task'
     const mode = draft.reportMode ?? this.config().settings.reportMode ?? 'active'
     let previousTaskId: string | undefined
+    const pending = this.store.get(key)
     const beforeSend = async (ref: { sessionId: string; messageId: string }) => {
+      // Replace the draft at the same key before enqueue. A lost response
+      // must never leave both a confirmable draft and a tracked task.
       if (track)
         await this.store.put(key, {
           kind: 'task',
@@ -1861,6 +1915,7 @@ export class Assistant {
           detail: '已登记，等待投递回执',
           updatedAt: Date.now(),
         })
+      else if (pending?.kind === 'deliveryDraft') await this.store.delete(key)
       if (this.config().revision !== draft.revision) throw Error('授权已变化，未发送')
     }
     let dispatched = false
@@ -1869,7 +1924,7 @@ export class Assistant {
       if (this.config().revision !== draft.revision) throw Error('授权已变化，未发送')
       dispatched = true
       // The point of no automatic retry. A lost reply after this point needs reconciliation.
-      this.drafts.delete(key)
+      this.transient.delete(key)
     }
     const message =
       track && !/[只仅]需?回复/.test(body) && !shortReply.test(body)
@@ -1893,7 +1948,7 @@ export class Assistant {
         previousTaskId = tasks.find(
           (t) => t.callerId === callerId && t.workspaceId === workspaceId && t.sessionId === sessionId,
         )?.id
-      if (this.config().revision !== draft.revision || (!automatic && !this.drafts.has(key)))
+      if (this.config().revision !== draft.revision || (!automatic && !this.pendingDrafts().has(key)))
         throw Error('授权已变化，未发送')
       const ref = await this.transport.send({
         callerId,
@@ -1904,11 +1959,15 @@ export class Assistant {
         beforeSend,
         onDispatch,
       })
-      this.drafts.delete(key)
+      await this.removeDraft(key)
       return ref
     } catch (error) {
       // Delivery calls onDispatch after its last busy/ownership check, immediately before enqueue.
-      if (!dispatched && track && this.store.get(key)) await this.store.delete(key)
+      if (!dispatched && this.store.get(key)?.kind !== 'deliveryDraft') {
+        if (pending?.kind === 'deliveryDraft' && this.config().revision === draft.revision)
+          await this.store.put(key, pending)
+        else if (track && this.store.get(key)?.kind === 'task') await this.store.delete(key)
+      }
       throw error
     } finally {
       this.dispatching.delete(lock)
@@ -2305,7 +2364,7 @@ export class Assistant {
       tasks,
       messages,
       reports: results.filter((r) => r.unread && !r.inReport && r.reportStatus !== 'spoken'),
-      drafts: this.drafts.size,
+      drafts: this.pendingDrafts().size,
     }
   }
 
@@ -2433,7 +2492,7 @@ export class Assistant {
         canHide: finished(t.status),
         hideAt: hideAt(t, settings.autoHide),
       })),
-      drafts: [...this.drafts.values()],
+      drafts: [...this.pendingDrafts().values()],
     }
   }
 }
