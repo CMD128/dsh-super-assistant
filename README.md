@@ -2,7 +2,7 @@
 
 在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的一个主会话里，把任务交给不同工作区，跟踪进度，在原会话收到结果。Markdown 笔记保存在你选定的目录里。
 
-**0.8.0-alpha.2.6 开发版** · [安装与使用](USAGE.md) · [English](#english) · [MIT](LICENSE)
+**0.8.0-alpha.2.6 预览版** · [安装与使用](USAGE.md) · [English](#english) · [MIT](LICENSE)
 
 ## 本版变化
 
@@ -32,12 +32,12 @@
 
 已在 Linux、Node.js 24.24.0 和 DSH Web 0.3.0-rc.4 验证。需要已安装的 DSH 和 pnpm。安装在运行 DSH Web 的机器和用户环境中。插件沿用宿主的模型和额度。
 
-1. 从当前公开的 [GitHub Release](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.2.4) 下载 `dsh-gw-assistant-0.8.0-alpha.2.4.tgz` 和 `SHA256SUMS`，进入下载目录。
+1. 从当前公开的 [GitHub Release](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.2.6) 下载 `dsh-gw-assistant-0.8.0-alpha.2.6.tgz` 和 `SHA256SUMS`，进入下载目录。
 2. 先核对校验值，再安装到 Web 配置。
 
 ```bash
 sha256sum -c SHA256SUMS
-dsh plugin --profile web add --offline ./dsh-gw-assistant-0.8.0-alpha.2.4.tgz
+dsh plugin --profile web add --offline ./dsh-gw-assistant-0.8.0-alpha.2.6.tgz
 ```
 
 3. 等在途任务结束，处理好未提交的草稿，重启 DSH Web。升级用户可以继续使用原主会话，建议检查任务回执和执行方式。首次安装请新建「私人助理」预设会话，在「私人助理 → 设置」里绑定主会话、选择专用记忆目录和工作区权限，保存。
@@ -61,11 +61,11 @@ npm pack --ignore-scripts
 
 DSH Super Assistant is a personal assistant plugin for DeepSeek Harness Web. Delegate tasks across workspaces, monitor progress, receive results in the originating conversation, and search Markdown notes. The interface is primarily in Chinese.
 
-The development build includes the stock DSH standard tools plus 12 assistant tools. DSH session permissions govern shell and file access independently of the plugin workspace list. Images attached to a request are forwarded by default to image-capable destinations.
+The preview includes the stock DSH standard tools plus 12 assistant tools. DSH session permissions govern shell and file access independently of the plugin workspace list. Images attached to a request are forwarded by default to image-capable destinations.
 
 In unrestricted mode, a single request can assign tasks across workspaces. You can follow up on a finished task while its result awaits review, or pause a specific task by its receipt number. Concurrent work in the same workspace is opt-in. Automatic reports use additional model quota. Select card or board-only feedback in settings to opt out.
 
-Download the [preview package](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.2.4) and its checksum. Run the installation commands above, restart DSH Web when idle, and choose the 私人助理 preset. Start with a dedicated notes directory and a read-only test workspace. Authorized content may reach your model provider. Unrestricted mode can send instructions for immediate execution.
+Download the [preview package](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.2.6) and its checksum. Run the installation commands above, restart DSH Web when idle, and choose the 私人助理 preset. Start with a dedicated notes directory and a read-only test workspace. Authorized content may reach your model provider. Unrestricted mode can send instructions for immediate execution.
 
 ## License
 
