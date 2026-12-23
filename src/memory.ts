@@ -1,10 +1,32 @@
+import { z } from 'zod'
 import { createHash, randomUUID } from 'node:crypto'
-import { constants, lstatSync, realpathSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  constants,
+  lstatSync,
+  realpathSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-export type Source = { id: string, path: string, writable: boolean }
-export type Note = { id: string, source: string, title: string, text: string, path: string }
+export type Source = { id: string; path: string; writable: boolean }
+export const member = z.object({ workspaceId: z.string().min(1), sessionId: z.string().min(1).optional() })
+export const category = z.enum(['project', 'fact', 'inference'])
+const origin = { at: z.number().int().nonnegative(), callerId: z.string().min(1) }
+export const entrySchema = z.discriminatedUnion('category', [
+  z.object({ ...origin, category: z.literal('project'), members: z.array(member).min(1) }),
+  z.object({ ...origin, category: z.enum(['fact', 'inference']) }),
+])
+export type Entry = z.infer<typeof entrySchema>
+export type Note = { id: string; source: string; title: string; text: string; path: string; entry?: Entry }
+export type RecordNote = Note & { entry: Entry }
+export const recordDir = join('gw-assistant', '.records')
 
 function checked(source: Source, path = '') {
   if (!isAbsolute(source.path)) throw new Error('资料集需要绝对路径')
@@ -73,6 +95,71 @@ function excerpt(text: string, terms: string[]) {
   return (start > 0 ? '…' : '') + text.slice(start, start + 320) + (text.length > start + 320 ? '…' : '')
 }
 
+function persist(source: Source, path: string, title: string, body: string) {
+  if (!title.trim() || /[\r\n]/.test(title)) throw new Error('标题须为一行非空文字')
+  if (!body.trim()) throw new Error('正文不能为空')
+  const parent = checked(source, dirname(path))
+  const temp = join(parent, '.' + randomUUID() + '.tmp')
+  try {
+    writeFileSync(temp, '# ' + title + '\n\n' + body + '\n', { mode: 0o600, flag: 'wx' })
+    renameSync(temp, join(source.path, path))
+  } finally {
+    rmSync(temp, { force: true })
+  }
+}
+
+// Scoped files stay outside the general Markdown index, even with an older plugin.
+function record(source: Source, path: string): RecordNote {
+  const note = load(source, path)
+  const header = /^<!-- dsh-assistant (.+) -->\r?\n/.exec(note.text)
+  if (!header) throw Error('交接或画像记录缺少来源信息')
+  const entry = entrySchema.parse(JSON.parse(header[1]))
+  return { ...note, id: 'record:' + note.id, entry, text: note.text.slice(header[0].length).trim() }
+}
+
+export function records(sources: Source[]): RecordNote[] {
+  const out: RecordNote[] = []
+  for (const source of sources) {
+    if (!lstatSync(join(source.path, recordDir), { throwIfNoEntry: false })) continue
+    for (const name of readdirSync(checked(source, recordDir))) {
+      if (!name.endsWith('.md')) continue
+      managed(join('gw-assistant', name))
+      out.push(record(source, join(recordDir, name)))
+    }
+  }
+  return out.sort((a, b) => b.entry.at - a.entry.at)
+}
+
+export function writeRecord(source: Source, title: string, body: string, entry: Entry, previous?: Note) {
+  if (!source.writable) throw Error('资料集只读或无权访问')
+  if (!body.trim()) throw Error('正文不能为空')
+  const own = join(checked(source), 'gw-assistant')
+  mkdirSync(own, { recursive: true, mode: 0o700 })
+  mkdirSync(join(checked(source, 'gw-assistant'), '.records'), { recursive: true, mode: 0o700 })
+  const path = previous?.path ?? join(recordDir, randomUUID() + '.md')
+  if (dirname(path) !== recordDir) throw Error('先前笔记类型不符')
+  persist(
+    source,
+    path,
+    title,
+    '<!-- dsh-assistant ' + JSON.stringify(entrySchema.parse(entry)) + ' -->\n\n' + body,
+  )
+  return record(source, path)
+}
+
+export function forgetRecord(source: Source, note: RecordNote) {
+  if (!source.writable || dirname(note.path) !== recordDir || record(source, note.path).id !== note.id)
+    throw Error('此记录不可删除')
+  unlinkSync(checked(source, note.path))
+}
+
+export function matchRecords(notes: RecordNote[], query: string) {
+  const terms = keywords(query)
+  return notes
+    .filter((n) => !query.trim() || terms.some((t) => (n.title + ' ' + n.text).toLowerCase().includes(t)))
+    .map((n) => ({ ...n, text: excerpt(n.text, terms) }))
+}
+
 export class Memory {
   private db: DatabaseSync
 
@@ -134,18 +221,9 @@ export class Memory {
   write(sources: Source[], sourceId: string, title: string, text: string, id?: string): Note {
     const source = sources.find(item => item.id === sourceId)
     if (!source?.writable) throw new Error('资料集只读或无权访问')
-    if (!title.trim() || /[\r\n]/.test(title)) throw new Error('标题须为一行非空文字')
-    if (!text.trim()) throw new Error('正文不能为空')
     const path = id === undefined ? join('gw-assistant', randomUUID() + '.md') : managed(this.read([source], id).path)
     mkdirSync(join(checked(source), 'gw-assistant'), { recursive: true, mode: 0o700 })
-    const dir = checked(source, 'gw-assistant')
-    const temp = join(dir, '.' + randomUUID() + '.tmp')
-    try {
-      writeFileSync(temp, '# ' + title + '\n\n' + text + '\n', { mode: 0o600, flag: 'wx' })
-      renameSync(temp, join(source.path, path))
-    } finally {
-      rmSync(temp, { force: true })
-    }
+    persist(source, path, title, text)
     const saved = load(source, path)
     if (id) this.db.prepare('DELETE FROM notes WHERE id = ?').run(id)
     this.index(saved, stampOf(source, path))

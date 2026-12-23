@@ -32,6 +32,7 @@ function setup(saved) {
   }
   const transport = {
     workspacePath: (id) => '/projects/' + id,
+    workspaceExists: (id) => directory.workspaces.some((w) => w.id === id),
     postResult: async () => {},
     presets: async () => [],
     contains: (workspaceId, id) =>
@@ -1978,6 +1979,10 @@ test('主动汇报按发起会话合并，忙时等待，重启后核对回复�
     links = []
   transport.prepareReport = async () => undefined
   await app.supervise()
+  assert.deepEqual(
+    (await app.snapshot()).tasks.map((t) => t.reportProgress),
+    ['queued', 'queued'],
+  )
   transport.prepareReport = async (caller, sender, n) => ({
     id: 'batch',
     after: 10,
@@ -1990,6 +1995,10 @@ test('主动汇报按发起会话合并，忙时等待，重启后核对回复�
   transport.reportOutcome = async () => 'pending'
   await Promise.all([app.supervise(), app.supervise()])
   assert.deepEqual(sent, [['main', 2]])
+  assert.deepEqual(
+    (await app.snapshot()).tasks.map((t) => t.reportProgress),
+    ['waiting', 'waiting'],
+  )
   assert.equal((await app.monitor()).reports.length, 0)
   assert.equal(app.reportContext('other', 'batch', 'a'), undefined)
   assert.equal(app.reportContext('main', 'arbitrary', 'a'), undefined)
@@ -1998,6 +2007,7 @@ test('主动汇报按发起会话合并，忙时等待，重启后核对回复�
   await open().supervise()
   await open().supervise()
   assert.equal(links.length, 2)
+  assert((await app.snapshot()).tasks.every((t) => !t.reportProgress))
   assert.equal(sent.length, 1)
   assert.equal(app.reportContext('main', 'batch', 'a'), undefined)
   assert.equal((await app.monitor()).tasks.length, 2)
@@ -2770,4 +2780,199 @@ test('点名补充的否定限制原样进入目标，撤销发送的否定句�
     await query('session_control', { sessionId: 'b', action: 'append' })
   }
   assert.deepEqual(actions, [['append', 'b']])
+})
+
+function projectNotes(t) {
+  const path = mkdtempSync(join(tmpdir(), 'gw-handoff-'))
+  const memory = new Memory(':memory:')
+  t.after(() => {
+    memory.close()
+    rmSync(path, { recursive: true, force: true })
+  })
+  const scope = {
+    ...settings,
+    mode: 'unrestricted',
+    sources: [{ id: '笔记', path, writable: true }],
+    workspaces: [...settings.workspaces, { id: 'w2', read: true, deliver: true }],
+  }
+  const { open, transport } = setup(scope)
+  const app = open(memory)
+  const write = (title, body, extra = {}) =>
+    app.propose(
+      'main',
+      {
+        kind: 'write',
+        category: 'project',
+        source: '笔记',
+        title,
+        body,
+        workspaceId: 'w1',
+        sessionId: 'a',
+        ...extra,
+      },
+      { text: '记录项目交接 ' + title + ' ' + body },
+    )
+  return { app, write, transport, scope, memory, reopen: () => open(memory) }
+}
+
+test('换 Main 后通过交接接续项目，撤销权限后关键词、原 ID 和自动召回都不可用', async (t) => {
+  const { write, reopen, scope } = projectNotes(t)
+  assert((await write('星湾', '暂停采集，下一步核对温度。')).executed)
+  const fresh = reopen()
+  const handoff = JSON.parse(fresh.context('继续上次的')).handoff
+  assert.equal(handoff.project.title, '星湾')
+  assert.match(handoff.project.text, /暂停采集/)
+  assert.equal(handoff.project.category, 'project')
+  const [note] = fresh.search('温度')
+  assert.equal(fresh.read(note.id).title, '星湾')
+  await fresh.save({ settings: { ...scope, workspaces: [] }, revision: 1 })
+  assert.deepEqual(fresh.search('温度'), [])
+  assert.throws(() => fresh.read(note.id), /无权/)
+  assert.doesNotMatch(fresh.context('继续星湾'), /星湾|暂停采集/)
+})
+
+test('同工作区两个项目不能靠最近更新时间猜测，指定项目只召回相应限制', async (t) => {
+  const { app, write } = projectNotes(t)
+  await write('星湾', '温度采集已暂停')
+  await write('雏鸟', '继续排版，不改配色')
+  const undecided = JSON.parse(app.context('继续上次的'))
+  assert.equal(undecided.handoff.clarify, true)
+  assert.equal(undecided.handoff.candidates.length, 2)
+  assert.doesNotMatch(JSON.stringify(undecided), /不改配色|温度采集/)
+  const specific = JSON.parse(app.context('继续星湾')).handoff
+  assert.equal(specific.project.title, '星湾')
+  assert.match(specific.project.text, /温度采集/)
+  assert.doesNotMatch(JSON.stringify(specific), /不改配色/)
+})
+
+test('项目按关注绑定实际交办，切换助理保留动态进度，取消关注仍可读笔记但停止追加进度', async (t) => {
+  const { app, write, reopen, transport } = projectNotes(t)
+  await write('星湾', '保留 Windows 采集暂停的决定。')
+  await app.pin({ workspaceId: 'w1', sessionId: 'a', pinned: true })
+  transport.send = async ({ beforeSend }) => {
+    const ref = { sessionId: 'a', messageId: 'm' }
+    await beforeSend(ref)
+    return ref
+  }
+  transport.inspect = async () => ({ status: 'review', detail: '已核实温度显示，等待验收。' })
+  const { taskId } = await app.propose(
+    'main',
+    { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查温度显示' },
+    { text: '交办检查温度显示' },
+  )
+  await app.tasks()
+  const read = () => JSON.parse(reopen().context('接着做星湾')).handoff
+  assert.equal(read().tasks[0].id, taskId)
+  assert.equal(read().tasks[0].status, 'review')
+  assert.match(read().tasks[0].progress, /等待验收/)
+  await app.pin({ workspaceId: 'w1', sessionId: 'a', pinned: false })
+  assert.deepEqual(read().tasks, [])
+  assert.match(read().project.text, /暂停/)
+})
+
+test('个人事实与推测分栏，更正和删除沿用原笔记流程，不能把个人资料变成项目', async (t) => {
+  const { app, reopen } = projectNotes(t)
+  const save = (category, title, body, noteId) =>
+    app.propose(
+      'main',
+      { kind: 'write', source: '笔记', title, body, category, noteId },
+      { text: (noteId ? '更正' : '记住') + body },
+    )
+  await save('fact', '语种', '我喜欢中文')
+  await save('inference', '设备', '可能喜欢小屏')
+  const info = JSON.parse(reopen().context('你好')).profile
+  assert.equal(info.facts[0].text, '我喜欢中文')
+  assert.equal(info.inferences[0].text, '可能喜欢小屏')
+  const id = info.inferences[0].id
+  await save('fact', '设备', '我喜欢大屏', id)
+  const updated = JSON.parse(app.context('你好')).profile
+  assert.equal(updated.facts.length, 2)
+  assert.equal(updated.inferences.length, 0)
+  await assert.rejects(save('project', '设备', '不可跨类型', id), /分别维护/)
+  const draft = await app.propose('main', { kind: 'forget', noteId: id }, { text: '忘掉设备偏好' })
+  assert.equal(draft.executed, false)
+  await app.submit(draft.id)
+  assert.throws(() => reopen().read(id), /无权/)
+})
+
+test('分组交接绑定原来每个成员，更换分组或撤销任一成员后不泄露混合摘要', async (t) => {
+  const { app, scope, write, transport } = projectNotes(t)
+  const groups = [
+    {
+      name: '联调',
+      members: [
+        { workspaceId: 'w1', sessionId: 'a' },
+        { workspaceId: 'w2', sessionId: 'b' },
+      ],
+    },
+  ]
+  await app.save({ settings: { ...scope, groups }, revision: 1 })
+  await write('联调', '联合校对秘密样本', { workspaceId: undefined, sessionId: undefined, group: '联调' })
+  const [note] = app.search('秘密样本')
+  assert.equal(app.read(note.id).entry.members.length, 2)
+  transport.contains = (w, id) => id !== 'b'
+  assert.doesNotMatch(app.context('联调'), /秘密样本/)
+  await app.save({ settings: { ...scope, groups: [], workspaces: settings.workspaces }, revision: 2 })
+  assert.deepEqual(app.search('秘密样本'), [])
+  assert.throws(() => app.read(note.id), /无权/)
+})
+
+test('指名其他项目或仅提到上次，不带出唯一交接，记录不能忽略项目绑定', async (t) => {
+  const { app, write } = projectNotes(t)
+  await write('星湾', '只在星湾保留的限制', { category: undefined })
+  assert.equal(JSON.parse(app.context('继续上次的')).handoff.project.title, '星湾')
+  assert.doesNotMatch(app.context('继续雏鸟'), /星湾/)
+  assert.doesNotMatch(app.context('上次天气预报准吗'), /星湾/)
+  await assert.rejects(write('星湾', '不要写进全局档案', { category: 'fact' }), /项目/)
+  await assert.rejects(write('星湾', '缺少工作区', { workspaceId: undefined }), /工作区/)
+  await assert.rejects(
+    write('星湾', '不要混用分组', { workspaceId: undefined, group: '联调' }),
+    /工作区|分组/,
+  )
+})
+
+test('定时检索默认关闭，逐次核实原生投递、会话、授权，仅分享确认事实与同位置交接', async (t) => {
+  const { scope, memory } = projectNotes(t)
+  const { list, open } = schedules()
+  const app = open(memory)
+  await app.save({ revision: 1, settings: scope })
+  await app.propose('main', lesson, planTurn())
+  list[0].lastDelivery = { messageId: 'clock', targetSessionId: 'a', deliveredAt: '2026-12-23T08:00:00Z' }
+  const save = (category, body, extra = {}) =>
+    app.propose(
+      'main',
+      { kind: 'write', source: '笔记', title: '学习', body, category, ...extra },
+      { text: '记住' + body },
+    )
+  await save('fact', '习惯使用中文')
+  await save('inference', '可能想学法语')
+  await save('project', '本周暂停实验', { workspaceId: 'w1', sessionId: 'a' })
+  await save('project', '另外一个项目', { workspaceId: 'w2' })
+  const lookup = (session = 'a', id = 'clock') => app.scheduledMemory(session, id, '学习')
+  await assert.rejects(lookup(), /未开启/)
+  await app.save({ revision: 2, settings: { ...scope, scheduleMemory: true } })
+  const result = JSON.stringify(await lookup())
+  assert.match(result, /习惯使用中文/)
+  assert.match(result, /暂停实验/)
+  assert.doesNotMatch(result, /另一个项目|另外一个项目|想学法语|callerId|workspaceId|gw-assistant/)
+  await assert.rejects(lookup('b'), /无权/)
+  await assert.rejects(lookup('a', 'forged'), /无权/)
+  list.push({ ...list[0], id: 'outside' })
+  await assert.rejects(lookup(), /无权/)
+  list.pop()
+  await app.save({ revision: 3, settings: { ...scope, scheduleMemory: true, workspaces: [] } })
+  await assert.rejects(lookup(), /无权/)
+})
+
+test('交接记录目录不能再作为普通资料源挂载绕过项目授权', async (t) => {
+  const { scope, write, app } = projectNotes(t)
+  await write('星湾', '保留采集限制')
+  const scoped = join(scope.sources[0].path, 'gw-assistant', '.records')
+  await assert.rejects(
+    app.save({
+      revision: 1,
+      settings: { ...scope, workspaces: [], sources: [{ id: '普通', path: scoped, writable: false }] },
+    }),
+    /交接记录目录/,
+  )
 })

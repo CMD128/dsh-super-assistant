@@ -1240,6 +1240,12 @@ try {
   })
   await (await import('./batch.mjs')).batch({ workspace, create, rpc, ask, model, snapshot, until })
   await (await import('./retry.mjs')).retry({ workspace, create, rpc, ask, model, snapshot, until })
+  await (
+    await import('./handoff.mjs')
+  ).handoff({ workspace, create, rpc, ask, model, snapshot, until, requests, temp })
+  await (
+    await import('./scheduled-memory.mjs')
+  ).scheduledMemory({ workspace, create, rpc, ask, model, snapshot, until, requests })
   const { report } = await import('./report.mjs')
   await report({
     workspace,

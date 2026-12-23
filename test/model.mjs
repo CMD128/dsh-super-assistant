@@ -41,6 +41,12 @@ export async function model() {
         : trigger && model.commands.find((c) => last.includes(c.marker))
     if (!trigger && !last.includes('tool_result') && last.includes('试读未生成的资料'))
       command = { tool: 'read', args: { file_path: 'missing-fixture.md' } }
+    if (
+      !last.includes('tool_result') &&
+      last.includes('查询画像并回答简短问候') &&
+      data.tools?.some((t) => t.name === 'assistant_schedule_memory')
+    )
+      command = { tool: 'assistant_schedule_memory', args: { query: '问候' } }
     if (trigger && last.includes('本轮自动汇报') && last.includes('两份文件需要确认'))
       command = { tool: 'bash', args: { command: 'pwd' } }
     if (command?.then) model.followup = command.then
@@ -52,6 +58,7 @@ export async function model() {
       command = model.followup
       model.followup = command.then
     }
+    if (last.includes('自动汇报仅允许获准的只读查询')) await model.answerHold
     const usage = { input_tokens: 10, output_tokens: 10 }
     const text =
       last.includes('自动汇报仅允许获准的只读查询')

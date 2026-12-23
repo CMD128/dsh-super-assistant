@@ -24,7 +24,7 @@ import {
 import { cadence, briefingRecord, due, fingerprint, type Briefing, type Generate } from './briefing.ts'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, join, sep } from 'node:path'
 import { realpathSync, statSync, lstatSync, mkdirSync } from 'node:fs'
 import { z } from 'zod'
 import {
@@ -38,7 +38,18 @@ import {
   projectsSchema,
 } from './projects.ts'
 import { directoryState, type Delivery } from './delivery.ts'
-import type { Memory, Note } from './memory.ts'
+import {
+  category,
+  recordDir,
+  records,
+  writeRecord,
+  forgetRecord,
+  matchRecords,
+  type Entry,
+  type RecordNote,
+  type Memory,
+  type Note,
+} from './memory.ts'
 
 const id = z.string().trim().min(1)
 const pinSchema = z.object({ workspaceId: id, sessionId: id.optional() })
@@ -50,6 +61,7 @@ const settingsSchema = z.object({
   reportDelay: z.number().int().min(0).max(300).optional(),
   autoSummary: z.boolean().optional(),
   parallelSessions: z.boolean().optional(),
+  scheduleMemory: z.boolean().optional(),
   scheduleTime: z
     .string()
     .regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/)
@@ -168,6 +180,7 @@ type Transport = Partial<Pick<Delivery, 'scheduler'>> &
     | 'presets'
     | 'register'
     | 'workspaceOf'
+    | 'workspaceExists'
     | 'workspacePath'
     | 'createSession'
   >
@@ -176,6 +189,10 @@ const proposal = z.discriminatedUnion('kind', [
   deliveryProposal.extend({ imageNumbers: z.string().optional() }),
   z.object({
     kind: z.literal('write'),
+    category: category.optional(),
+    workspaceId: id.optional(),
+    sessionId: z.string().optional(),
+    group: id.optional(),
     source: id,
     title: id.max(128),
     body: id.max(6000),
@@ -207,6 +224,8 @@ type Draft = (
   reportMode?: Task['reportMode']
   edit?: PlanEdit
   previous?: string
+  entry?: Entry
+  previousEntry?: Entry
 }
 type Target = { sessionId: string; start: number; inputId: string }
 const sameTarget = (a: Target, b: Target) =>
@@ -392,6 +411,12 @@ function acknowledge(row: Task): Task {
     ...(cancel ? { chatPending: false, wake: undefined } : {}),
   })
 }
+function reportProgress(t: Task) {
+  if (t.reportStatus) return
+  if (t.wake) return 'waiting'
+  if (t.chatPending && t.reportMode && t.reportMode !== 'card') return 'queued'
+}
+
 function hideAt(t: Task, delay: 'now' | 'hour' | 'day' | 'never' = 'hour') {
   if (t.hidden !== undefined) return t.hidden ? 0 : undefined
   if (t.status === 'completed' && t.receipt && t.seen === t.receipt) return 0
@@ -482,6 +507,8 @@ export class Assistant {
         if (prepare(s.path, defaults.memory)) continue
         if (!isAbsolute(s.path) || !statSync(s.path).isDirectory()) throw Error('请选择已存在的绝对目录')
         s.path = realpathSync(s.path)
+        if (s.path.endsWith(sep + recordDir))
+          throw Error('交接记录目录不能作为普通资料源，请选择上层记忆目录')
       }
       for (const path of create) mkdirSync(path, { mode: 0o700 })
       const visible = (p: z.infer<typeof pinSchema>) =>
@@ -530,23 +557,96 @@ export class Assistant {
     return this.snapshot()
   }
 
-  search(query: string) {
-    return this.memory.search(this.config().settings.sources, query)
+  private visibleEntry(entry: Entry) {
+    const { settings } = this.config()
+    return (
+      entry.category !== 'project' ||
+      entry.members.every(
+        ({ workspaceId, sessionId }) =>
+          settings.workspaces.some((w) => w.id === workspaceId && w.read) &&
+          (sessionId
+            ? this.transport.contains(workspaceId, sessionId)
+            : this.transport.workspaceExists(workspaceId)),
+      )
+    )
   }
-  read(noteId: string) {
+
+  private recordNotes() {
+    return records(this.config().settings.sources).filter((n) => this.visibleEntry(n.entry))
+  }
+  search(query: string) {
+    const found = matchRecords(this.recordNotes(), query)
+    const general = this.memory.search(this.config().settings.sources, query)
+    return [...found.slice(0, 5), ...general]
+  }
+  read(noteId: string): Note {
+    if (noteId.startsWith('record:')) {
+      const note = this.recordNotes().find((n) => n.id === noteId)
+      if (!note) throw Error('记忆不存在或无权访问')
+      return note
+    }
     return this.memory.read(this.config().settings.sources, noteId)
   }
-  cite({ id, source, title, text }: Note) {
-    return { id, source, title, citation: source + '《' + title + '》', text }
+  cite({ id, source, title, text, entry }: Note) {
+    return { id, source, title, citation: source + '《' + title + '》', text, ...entry }
   }
+
+  private handoff(query: string, entries: RecordNote[]) {
+    const projects = entries.filter((n) => n.entry.category === 'project')
+    const named = projects.filter((n) => query.toLowerCase().includes(n.title.toLowerCase()))
+    const resume =
+      /^(?:请|帮我|我们)?(?:继续|接着)(?:做|推进)?(?:(?:上次|之前|刚才|昨天)(?:的|那个)?)?(?:项目|任务|工作)?[吧。！!？? ]*$/
+    if (!named.length && !resume.test(query.trim())) return
+    const candidates = named.length ? named : projects
+    if (!candidates.length) return
+    if (candidates.length > 1)
+      return { clarify: true, candidates: candidates.slice(0, 8).map(({ title, id }) => ({ title, id })) }
+    const selected = candidates[0]
+    const matches = (item: { workspaceId: string; sessionId?: string }, task: Task) =>
+      item.workspaceId === task.workspaceId && (!item.sessionId || item.sessionId === task.sessionId)
+    const pins = this.config().pins ?? []
+    const tasks: Task[] = []
+    for (const [, row] of this.store.entries()) {
+      if (row.kind !== 'task' || !pins.some((p) => matches(p, row)) || !this.canAccess(row, true)) continue
+      const owners = projects.filter(
+        (n) => n.entry.category === 'project' && n.entry.members.some((m) => matches(m, row)),
+      )
+      if (owners.length === 1 && owners[0] === selected) tasks.push(row)
+    }
+    return {
+      project: this.cite(selected),
+      tasks: tasks
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, 3)
+        .map((t) => ({
+          id: t.id,
+          sessionId: t.sessionId,
+          status: t.status,
+          updatedAt: t.updatedAt,
+          title: t.title,
+          progress: summary(t),
+        })),
+    }
+  }
+
   context(query: string) {
     const { sources, main, mode, projects } = this.config().settings
-    const core = this.search('').filter((n) => /^(USER|MEMORY)\.md$/i.test(n.path))
-    const matches = query ? this.search(query.slice(0, 250)) : []
+    const entries = this.recordNotes()
+    const handoff = this.handoff(query, entries)
+    const profilePart = (kind: 'fact' | 'inference', limit: number) =>
+      entries
+        .filter((n) => n.entry.category === kind)
+        .slice(0, limit)
+        .map((n) => this.cite({ ...n, text: n.text.slice(0, 320) }))
+    const profile = { facts: profilePart('fact', 5), inferences: profilePart('inference', 3) }
+    const core = this.memory.search(sources, '').filter((n) => /^(USER|MEMORY)\.md$/i.test(n.path))
+    const matches = query ? this.memory.search(sources, query.slice(0, 250)) : []
     const notes = [...new Map([...core, ...matches].map((n) => [n.id, n])).values()].slice(0, 5)
     return JSON.stringify({
       main,
       mode: mode ?? 'confirm',
+      handoff,
+      ...(profile.facts.length || profile.inferences.length ? { profile } : {}),
       newProjects: projects?.read ? { preset: projects.preset, read: projects.read } : false,
       sources: sources.map(({ id, writable }) => ({ id, writable })),
       notes: notes.map((n) => this.cite(n)),
@@ -596,6 +696,11 @@ export class Assistant {
     )
     if (this.config().revision !== revision) throw Error('授权已变化，请重新查询')
     return {
+      ...(includePresets && {
+        groups: settings.groups
+          ?.filter((g) => g.members.length && g.members.every((m) => allowed(m.workspaceId)?.read))
+          .map((g) => g.name),
+      }),
       ...(presets ? { projectPresets: presets } : {}),
       workspaces,
       sessions: all.sessions.filter((s) => !s.assistant && allowed(s.workspaceId)),
@@ -1307,6 +1412,46 @@ export class Assistant {
     if (!this.transport.scheduler) throw Error('未启用 DSH 自动化服务')
     return this.transport.scheduler()
   }
+  scheduleMemoryEnabled() {
+    return this.config().settings.scheduleMemory === true
+  }
+
+  async scheduledMemory(sessionId: string, messageId: string, query: string) {
+    if (!this.scheduleMemoryEnabled()) throw Error('定时任务记忆查询未开启')
+    const term = id.max(250).parse(query)
+    const { revision } = this.config()
+    const delivered = (await this.scheduler().catalog()).filter(
+      (e) => e.lastDelivery?.messageId === messageId && e.lastDelivery.targetSessionId === sessionId,
+    )
+    // The scheduler may merge several rules into one message, including unrelated ones.
+    const binding = delivered.length === 1 ? this.store.get(delivered[0].id) : undefined
+    const current = this.config()
+    if (
+      current.revision !== revision ||
+      binding?.kind !== 'automation' ||
+      !current.settings.workspaces.some((w) => w.id === binding.workspaceId && w.read && w.deliver) ||
+      !this.transport.contains(binding.workspaceId, sessionId)
+    )
+      throw Error('无权为这条定时消息查询记忆')
+    const notes = this.recordNotes().filter((n) => {
+      if (sensitive.test(n.title + '\n' + n.text)) return false
+      return (
+        n.entry.category === 'fact' ||
+        (n.entry.category === 'project' &&
+          n.entry.members.every(
+            (m) => m.workspaceId === binding.workspaceId && (!m.sessionId || m.sessionId === sessionId),
+          ))
+      )
+    })
+    return matchRecords(notes, term)
+      .slice(0, 5)
+      .map((n) => ({
+        citation: n.source + '《' + n.title + '》',
+        category: n.entry.category,
+        text: n.text,
+      }))
+  }
+
   private async scopedPlans(cached?: Awaited<ReturnType<Transport['list']>>) {
     const { revision, settings } = this.config()
     const entries = await this.scheduler().catalog()
@@ -1708,11 +1853,38 @@ export class Assistant {
         (note && (note.source !== source || !note.path.startsWith('gw-assistant/')))
       )
         throw Error('此资料不可写')
+      let entry: Entry | undefined
+      if (request.kind === 'write') {
+        if (request.sessionId && !request.workspaceId) throw Error('指定会话时需要工作区')
+        const scoped = request.workspaceId || request.group
+        const kind = request.category ?? note?.entry?.category ?? (scoped ? 'project' : undefined)
+        if (scoped && kind !== 'project') throw Error('只有项目交接可以绑定工作区或分组')
+        if (note && !!note.entry !== !!kind) throw Error('普通笔记和交接记录不可互相覆盖')
+        if (request.noteId && note?.entry && (kind === 'project') !== (note.entry.category === 'project'))
+          throw Error('项目与个人档案需分别维护')
+        if (kind) {
+          const origin = { at: Date.now(), callerId }
+          if (kind === 'project') {
+            const prior = note?.entry?.category === 'project' ? note.entry.members : undefined
+            if (request.group && request.workspaceId) throw Error('请指定工作区或分组之一')
+            const members = request.group
+              ? config.settings.groups?.find((g) => g.name === request.group)?.members
+              : request.workspaceId
+                ? [{ workspaceId: request.workspaceId, sessionId: request.sessionId || undefined }]
+                : prior
+            if (!members?.length) throw Error('项目交接需要指定可读的工作区、会话或已有分组')
+            entry = { ...origin, category: kind, members }
+            if (!this.visibleEntry(entry)) throw Error('关联项目无阅读权限或会话已移出')
+          } else entry = { ...origin, category: kind }
+        }
+      }
       draft = {
         ...base,
         ...request,
         target: source,
         previous: note?.text,
+        previousEntry: note?.entry,
+        entry,
         title: request.kind === 'write' ? request.title : note!.title,
         body: request.kind === 'write' ? request.body : note!.text,
       }
@@ -1937,10 +2109,22 @@ export class Assistant {
     }
     if (draft.kind === 'write' || draft.kind === 'forget') {
       const { settings, revision } = this.config()
-      if (draft.revision !== revision || (draft.noteId && this.read(draft.noteId).text !== draft.previous))
+      const note = draft.noteId ? this.read(draft.noteId) : undefined
+      if (
+        draft.revision !== revision ||
+        note?.text !== draft.previous ||
+        JSON.stringify(note?.entry) !== JSON.stringify(draft.previousEntry)
+      )
         throw Error('资料已变化，请重新提出')
-      if (draft.kind === 'write')
+      if (draft.kind === 'write' && draft.entry) {
+        if (!this.visibleEntry(draft.entry)) throw Error('关联项目授权已变化')
+        const source = settings.sources.find((s) => s.id === draft.source)
+        if (!source) throw Error('资料目录已移除')
+        writeRecord(source, draft.title, draft.body, draft.entry, note)
+      } else if (draft.kind === 'write')
         this.memory.write(settings.sources, draft.source, draft.title, draft.body, draft.noteId)
+      else if (note?.entry)
+        forgetRecord(settings.sources.find((s) => s.id === note.source)!, note as RecordNote)
       else this.memory.forget(settings.sources, draft.noteId)
       this.transient.delete(key)
       return this.snapshot()
@@ -2665,6 +2849,7 @@ export class Assistant {
         ...t,
         summary: t.syncError ?? summary(t),
         canHide: finished(t.status),
+        reportProgress: reportProgress(t),
         hideAt: hideAt(t, settings.autoHide),
       })),
       drafts: [...this.pendingDrafts().values()],

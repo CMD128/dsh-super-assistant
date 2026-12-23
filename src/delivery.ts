@@ -14,7 +14,7 @@ declare module '@deepseek-ai/dsh-session/types' {
 }
 
 // DSH can inject a change notice before the scheduled delivery in the same turn.
-function isTurnInput(data: {
+export function isTurnInput(data: {
   source?: { kind: string }
   content?: ReturnType<typeof createUserMessage>['content']
 }) {
@@ -120,6 +120,9 @@ export class Delivery {
     this.ctx = ctx
   }
 
+  workspaceExists(workspaceId: string): boolean {
+    return !!this.ctx.workspaceRegistry.get(workspaceId)
+  }
   workspacePath(workspaceId: string): string {
     const path = this.ctx.workspaceRegistry.get(workspaceId)?.path
     if (!path) throw Error('工作区目录不可用')

@@ -35,6 +35,7 @@ export async function report({
     },
   })
   const hold = Promise.withResolvers()
+  const answer = Promise.withResolvers()
   model.reportHold = hold.promise
   await ask(main, marker)
   const trace = async () => {
@@ -54,12 +55,30 @@ export async function report({
     await page.waitForTimeout(900)
     assert((await rpc('session/state', { sessionId: main })).running)
     assert.equal((await trace()).filter(incoming).length, 0)
+    await page.goto(new URL('/?pending#gw-assistant-home', page.url()).href)
+    await page.locator('.gw-nav').getByText('任务', { exact: true }).click()
+    await page
+      .locator('.gw-task')
+      .getByText('等待回传给助理', { exact: true })
+      .first()
+      .waitFor({ timeout: 6000 })
+    model.answerHold = answer.promise
   } finally {
     hold.resolve()
     model.reportHold = undefined
   }
   console.log('PASS Main 忙碌中执行方已经完成，汇报等到 Main 空闲')
-  await until(async () => (await trace()).some(incoming), 'Main 原生收件')
+  try {
+    await until(async () => (await trace()).some(incoming), 'Main 原生收件')
+    const card = page.locator('.gw-task').filter({ hasText: '回传中，等待助理答复' })
+    await card.first().waitFor({ timeout: 8000 })
+    await card.first().locator('.gw-cardtext').click()
+    await card.first().locator('.gw-body').filter({ hasText: '两份文件需要确认' }).waitFor({ timeout: 4000 })
+    console.log('PASS 等待回传和等待答复分别显示，模型还未答复时可从任务卡查看执行方原文')
+  } finally {
+    answer.resolve()
+    model.answerHold = undefined
+  }
   await until(
     async () =>
       (await trace()).some(

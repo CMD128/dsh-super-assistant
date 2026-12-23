@@ -12,6 +12,7 @@ type Settings = {
   reportDelay?: number
   autoSummary?: boolean
   parallelSessions?: boolean
+  scheduleMemory?: boolean
   scheduleTime?: string
   autoHide?: 'now' | 'hour' | 'day' | 'never'
   mode?: 'confirm' | 'assistant' | 'unrestricted'
@@ -77,6 +78,7 @@ type Snapshot = {
     callerId: string
     target: string
     body: string
+    entry?: import('./memory.ts').Entry
     previous?: string
     noteId?: string
   }[]
@@ -95,6 +97,7 @@ type Snapshot = {
     live?: Feed['tasks'][number]['live']
     ai?: string
     reportStatus?: 'spoken' | 'fallback'
+    reportProgress?: 'queued' | 'waiting'
     canHide: boolean
     summary: string
     brief?: string
@@ -1175,6 +1178,12 @@ function factory(require: (id: 'react') => typeof React) {
                 showSession && ' / ' + (session?.title ?? '会话不可用'),
               ),
               !full && task.summary !== task.title && h('span', { className: 'gw-summary' }, task.summary),
+              task.reportProgress &&
+                h(
+                  'span',
+                  { className: 'gw-place' },
+                  task.reportProgress === 'queued' ? '等待回传给助理' : '回传中，等待助理答复',
+                ),
               h(
                 'span',
                 { className: 'gw-more' },
@@ -1227,6 +1236,17 @@ function factory(require: (id: 'react') => typeof React) {
               ...snap.drafts.map((d) => {
                 const send = d.kind === 'task' || d.kind === 'message'
                 const caller = snap.sessions.find((s) => s.id === d.callerId)
+                const scope =
+                  d.entry?.category === 'project'
+                    ? d.entry.members
+                        .map((m) => {
+                          const workspace =
+                            snap.workspaces.find((w) => w.id === m.workspaceId)?.name ?? m.workspaceId
+                          const session = snap.sessions.find((s) => s.id === m.sessionId)
+                          return m.sessionId ? workspace + ' / ' + (session?.title || m.sessionId) : workspace
+                        })
+                        .join('、')
+                    : undefined
                 return h(
                   'article',
                   { className: 'gw-draft', key: d.id },
@@ -1260,6 +1280,16 @@ function factory(require: (id: 'react') => typeof React) {
                     : d.kind === 'project'
                       ? h('p', null, '创建于 ', d.parentDir ?? snap.settings.projects?.root, '/', d.target)
                       : h('p', null, send ? '发往 ' : '资料位置 ', d.target),
+                  d.entry &&
+                    h(
+                      'p',
+                      null,
+                      scope
+                        ? '项目交接 · ' + scope
+                        : d.entry.category === 'fact'
+                          ? '个人档案 · 已确认事实'
+                          : '个人档案 · 待核实推测',
+                    ),
                   d.kind === 'write' &&
                     d.noteId &&
                     h(
@@ -2004,6 +2034,22 @@ function factory(require: (id: 'react') => typeof React) {
                   }),
                 ),
                 h('p', null, '仅用于明确要求每天执行、未指定时刻的新计划。留空时先询问。已有计划不变。'),
+                h(
+                  'label',
+                  null,
+                  h('input', {
+                    type: 'checkbox',
+                    checked: !!value.scheduleMemory,
+                    onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                      change({ scheduleMemory: e.target.checked }),
+                  }),
+                  '允许助理创建的定时任务查询记忆',
+                ),
+                h(
+                  'p',
+                  null,
+                  '仅限允许管理的工作区。执行模型可按需读取个人确认事实和本工作区或本会话的交接摘要。关闭后停止新查询，已有对话记录保留。',
+                ),
               ),
               h(
                 'div',
