@@ -26,8 +26,14 @@ function host() {
   ]
   const controller = { list: async () => ({ items }) }
   const agentPresets = { presetForSession: (session) => session.preset }
-  const delivery = new Delivery({ sessionController: controller, workspaceRegistry: registry, agentPresets })
-  return { delivery, controller, workspace, registry }
+  const llm = {}
+  const delivery = new Delivery({
+    sessionController: controller,
+    workspaceRegistry: registry,
+    agentPresets,
+    llm,
+  })
+  return { delivery, controller, workspace, registry, llm }
 }
 
 test('可被动发现所属工作区及助理预设，排除归档、子代理与游离会话', async () => {
@@ -616,4 +622,16 @@ test('仅同一检索在后续步骤成功且有交付依据时恢复，其他�
     ])
     assert.equal((await delivery.inspect('s1', 'mine', true)).status, expected)
   }
+})
+
+test('跨会话转交真实图片块，纯文本目标拒绝整条消息', async () => {
+  const { delivery, sent, agent, llm } = sender()
+  const image = { attachmentId: 'img', mediaType: 'image/png', width: 10, height: 10, bytes: 91 }
+  agent.model = { current: () => ({ provider: 'local', model: 'fixture' }) }
+  llm.resolveModelInfo = async () => ({ inputModalities: ['text'] })
+  await assert.rejects(delivery.send({ ...request, images: [image] }), /图片/)
+  assert.equal(sent.length, 0)
+  llm.resolveModelInfo = async () => ({ inputModalities: ['text', 'image'] })
+  await delivery.send({ ...request, images: [image] })
+  assert.deepEqual(sent[0].content.at(-1), { type: 'image', attachment: image })
 })

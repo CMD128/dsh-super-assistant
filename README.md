@@ -2,13 +2,14 @@
 
 在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的一个主会话里，把任务交给不同工作区，跟踪进度，在原会话收到结果。Markdown 笔记保存在你选定的目录里。
 
-**0.8.0-alpha.2.5 开发版** · [安装与使用](USAGE.md) · [English](#english) · [MIT](LICENSE)
+**0.8.0-alpha.2.6 开发版** · [安装与使用](USAGE.md) · [English](#english) · [MIT](LICENSE)
 
 ## 本版变化
 
+- **标准模式工具加 12 项助理工具。** 助理可以直接运行终端命令、读写文件、搜索、查看图片和调用子代理。有阅读权限时还可查工作区登记路径，再用终端核实。
+- **随消息交办图片。** 把截图和要求放在同一条消息里。默认附上本条消息的全部图片，也可以指定「第一张发给甲，第二张发给乙」。目标模型未声明支持图片时，整条图文消息暂停投递。
 - **无限制模式直接交办。** 「不用重复登录」「如果失败就汇报」等措辞不再让整轮任务进入审批。明确说「只起草」或「先别发」仍可留稿。
 - **消息和任务草稿保存在本机。** 保存设置、重开网页和重启 DSH 后仍可确认。切换模式不会补发，撤销管理权限会移除对应草稿。
-
 - **一次交办多项任务。** 无限制模式可同时安排不同工作区。一个工作区忙碌时，其他工作区仍可接收任务。自动交办受阻不会留下审批草稿。
 - **在原会话继续追问。** 有明确结束记录的待核对结果会保留在看板，追问无需先手动关掉旧任务。丢失投递回执时仍须先核对。
 - **按编号跟进。** 收到多项交办回执后，可以接着说「给第一项补充要求：核对出处」或「暂停第二项」。编号按工具调用顺序分配。目标已结束时不会改停其他会话。
@@ -42,9 +43,11 @@ dsh plugin --profile web add --offline ./dsh-gw-assistant-0.8.0-alpha.2.4.tgz
 3. 等在途任务结束，处理好未提交的草稿，重启 DSH Web。升级用户可以继续使用原主会话，建议检查任务回执和执行方式。首次安装请新建「私人助理」预设会话，在「私人助理 → 设置」里绑定主会话、选择专用记忆目录和工作区权限，保存。
 4. 首次试用建议选择「逐项确认」，只开放一个测试工作区。也可以按[隔离试用说明](USAGE.md#先在独立环境试用)使用独立配置。
 
-**权限提醒**　已授权的会话内容和笔记片段可能发送给当前模型。无限制模式可直接交办部署、重启等操作，目标会话可能立即执行。不要把凭据目录或整个主目录设为记忆目录。笔记、计划和新建项目草稿在保存设置或重启后失效。升级前请先处理旧版尚未保存的草稿。
+**权限提醒**　助理的工作区授权控制跨会话访问。终端、文件等原生工具沿用 DSH 会话权限，可能访问授权列表以外的文件。已授权的会话内容和笔记片段可能发送给当前模型。无限制模式可直接交办部署、重启等操作，目标会话可能立即执行。不要把凭据目录或整个主目录设为记忆目录。笔记、计划和新建项目草稿在保存设置或重启后失效。升级前请先处理旧版尚未保存的草稿。
 
 ## 从源码验证
+
+构建时，`build.mjs` 将锁定版本的 DSH Web 标准预设工具列表和 `src/assistant.patch.yml` 合成为 `cordis.patch.yml`。本机另行定制的标准预设不会自动同步。
 
 ```bash
 npm ci --ignore-scripts
@@ -58,10 +61,12 @@ npm pack --ignore-scripts
 
 DSH Super Assistant is a personal assistant plugin for DeepSeek Harness Web. Delegate tasks across workspaces, monitor progress, receive results in the originating conversation, and search Markdown notes. The interface is primarily in Chinese.
 
+The development build includes the stock DSH standard tools plus 12 assistant tools. DSH session permissions govern shell and file access independently of the plugin workspace list. Images attached to a request are forwarded by default to image-capable destinations.
+
 In unrestricted mode, a single request can assign tasks across workspaces. You can follow up on a finished task while its result awaits review, or pause a specific task by its receipt number. Concurrent work in the same workspace is opt-in. Automatic reports use additional model quota. Select card or board-only feedback in settings to opt out.
 
 Download the [preview package](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.2.4) and its checksum. Run the installation commands above, restart DSH Web when idle, and choose the 私人助理 preset. Start with a dedicated notes directory and a read-only test workspace. Authorized content may reach your model provider. Unrestricted mode can send instructions for immediate execution.
 
 ## License
 
-[MIT](LICENSE) © 2026 CMD128. The bundled Zod code retains its [MIT notice](THIRD_PARTY_LICENSES.txt).
+[MIT](LICENSE) © 2026 CMD128. The bundled Zod code and DSH standard preset retain their [MIT notices](THIRD_PARTY_LICENSES.txt).

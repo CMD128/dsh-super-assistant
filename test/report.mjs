@@ -69,6 +69,8 @@ export async function report({
       ),
     'Main 主动回复',
   )
+  assert(requests.some((r) => JSON.stringify(r.messages.at(-1)).includes('自动汇报仅允许获准的只读查询')))
+  console.log('PASS 自动汇报中原生终端调用被拒绝，随后可正常答复')
   assert.equal((await trace()).filter(incoming).length, 1)
   console.log('PASS 原生收件仅一次，未追加用户消息也能主动回答')
 

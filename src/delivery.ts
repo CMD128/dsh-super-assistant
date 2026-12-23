@@ -1,3 +1,4 @@
+import { imageBlocks, requireVision, type ImageRef } from './images.ts'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import { observe } from './observation.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -35,6 +36,7 @@ type Request = {
   sessionId: string
   title: string
   message: string
+  images?: ImageRef[]
   onDispatch?: () => void
   beforeSend?: (ref: Reference) => Promise<void>
 }
@@ -217,11 +219,13 @@ export class Delivery {
     callerId?: string,
     body?: string,
     repeat?: number,
+    images?: ImageRef[],
   ) {
     for (let attempt = 0; attempt < 2; attempt++) {
       const row = await this.openTurn(ref.sessionId)
       if (!row || row.ref.start !== ref.start || row.ref.inputId !== ref.inputId)
         throw Error('执行轮次已变化或已结束，请刷新')
+      if (action === 'append' && images?.length) await requireVision(this.ctx.llm, row.agent)
       if (!allowed()) throw Error('管理权限已变化')
       if (
         this.ctx.agents.get(ref.sessionId) !== row.agent ||
@@ -251,6 +255,7 @@ export class Delivery {
           content: [
             { type: 'text', text: 'Session ' + callerId + ' sent a message: ' },
             { type: 'text', text },
+            ...imageBlocks(action === 'append' ? images : undefined),
           ],
           source: { kind: 'agent-message', form: 'relay', senderSessionId: callerId as SessionId },
         })
@@ -391,11 +396,13 @@ export class Delivery {
         throw Error('目标会话忙，请稍后重新确认交办')
       }
     }
+    if (request.images?.length) await requireVision(this.ctx.llm, found.agent)
     checkReady()
     const input = createUserMessage({
       content: [
         { type: 'text', text: `Session ${callerId} sent a message: ` },
         { type: 'text', text: message },
+        ...imageBlocks(request.images),
       ],
       source: { kind: 'agent-message', form: 'relay', senderSessionId: callerId as SessionId },
     })

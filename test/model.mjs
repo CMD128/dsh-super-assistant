@@ -13,6 +13,12 @@ export async function model() {
     }
     const body = []
     for await (const chunk of req) body.push(chunk)
+    // Exercise DSH's native inline image path with a Messages-only endpoint.
+    if (req.headers['content-type']?.startsWith('multipart/form-data')) {
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'Files API unavailable' } }))
+      return
+    }
     const data = JSON.parse(Buffer.concat(body))
     requests.push(data)
     const last = JSON.stringify(data.messages?.at(-1), (_key, value) =>
@@ -27,13 +33,16 @@ export async function model() {
     )
       await model.hold
     if (last.includes('tool_result') && last.includes('tracking')) await model.reportHold
-    const writer = data.tools?.some((t) => t.name === 'write')
+    const writer =
+      !data.tools?.some((t) => t.name === 'assistant_draft') && data.tools?.some((t) => t.name === 'write')
     let command =
       writer && last.includes('在雏鸟目录下创建 README.md') && !last.includes('tool_result')
         ? { tool: 'write', args: { file_path: '雏鸟/README.md', content: '启动成功' } }
         : trigger && model.commands.find((c) => last.includes(c.marker))
     if (!trigger && !last.includes('tool_result') && last.includes('试读未生成的资料'))
       command = { tool: 'read', args: { file_path: 'missing-fixture.md' } }
+    if (trigger && last.includes('本轮自动汇报') && last.includes('两份文件需要确认'))
+      command = { tool: 'bash', args: { command: 'pwd' } }
     if (command?.then) model.followup = command.then
     else if (
       last.includes('tool_result') &&
@@ -45,7 +54,7 @@ export async function model() {
     }
     const usage = { input_tokens: 10, output_tokens: 10 }
     const text =
-      last.includes('本轮自动汇报') && last.includes('两份文件需要确认')
+      last.includes('自动汇报仅允许获准的只读查询')
         ? '比对结果已返回，请核对两份文件。'
         : JSON.stringify(data.system ?? '').includes('生成私人助理交办汇报')
           ? last.includes('新增分析覆盖')

@@ -350,20 +350,42 @@ try {
   await page.getByText('确认写入').waitFor()
   console.log('PASS 空白主会话可监视，自动出现模型草稿并进入确认页')
   const assistantCall = requests.find((r) => r.tools?.some((t) => t.name === 'assistant_draft'))
-  assert.deepEqual(assistantCall.tools.map((t) => t.name).sort(), [
-    'assistant_create_project',
-    'assistant_directory',
-    'assistant_draft',
-    'assistant_project_overview',
-    'assistant_read',
-    'assistant_schedule',
-    'assistant_search',
-    'assistant_session_control',
-    'assistant_session_read',
-    'assistant_session_search',
-    'assistant_session_status',
-    'assistant_tasks',
-  ])
+  const standardSession = await create(personal, 'standard')
+  await ask(standardSession, '核对标准模式工具清单')
+  const standardCall = await until(
+    () => requests.find((r) => JSON.stringify(r.messages).includes('核对标准模式工具清单')),
+    '标准工具',
+  )
+  const nativeNames = standardCall.tools.map((t) => t.name)
+  for (const name of ['read', 'write', 'bash', 'web_fetch', 'read_image'])
+    assert(nativeNames.includes(name), name)
+  assert.deepEqual(
+    assistantCall.tools
+      .map((t) => t.name)
+      .filter((name) => !name.startsWith('assistant_'))
+      .sort(),
+    nativeNames.sort(),
+  )
+  assert.deepEqual(
+    assistantCall.tools
+      .map((t) => t.name)
+      .filter((name) => name.startsWith('assistant_'))
+      .sort(),
+    [
+      'assistant_create_project',
+      'assistant_directory',
+      'assistant_draft',
+      'assistant_project_overview',
+      'assistant_read',
+      'assistant_schedule',
+      'assistant_search',
+      'assistant_session_control',
+      'assistant_session_read',
+      'assistant_session_search',
+      'assistant_session_status',
+      'assistant_tasks',
+    ],
+  )
   assert.match(JSON.stringify(assistantCall.messages), /湖绿色/)
   assert.match(JSON.stringify(assistantCall.messages), /蓝莓/)
   await page.locator('.gw-nav').getByText('任务', { exact: true }).click()
@@ -381,7 +403,7 @@ try {
       ),
     '跨会话召回',
   )
-  console.log('PASS 只开放 12 个助理工具，按本轮内容召回，新会话记得确认的事实')
+  console.log('PASS 标准模式完整工具集加 12 个助理工具，按本轮内容召回，新会话记得确认的事实')
   const memoryId = JSON.stringify(
     requests.find(
       (r) =>
@@ -411,7 +433,10 @@ try {
     return JSON.stringify(result)
   }
   const allowed = await queryTool('列举可交办会话', 'assistant_directory', {}, target)
+  assert(allowed.includes(join(temp, '项目甲')))
   assert(!allowed.includes(baselineWs))
+  await queryTool('只读核对工作目录', 'bash', { command: 'pwd' }, join(temp, '个人'))
+  console.log('PASS 私人助理能获取工作区登记路径并通过原生终端核实会话目录')
   await queryTool('找到指定笔记', 'assistant_search', { query: '项目甲' }, memoryId)
   const noteResult = await queryTool('阅读笔记全文', 'assistant_read', { noteId: memoryId }, '界面选中文')
   console.log('PASS 临时助理通过工具查询获准会话、搜索笔记并阅读原文')
@@ -454,27 +479,61 @@ try {
     tool: 'assistant_draft',
     args: { kind: 'message', workspaceId: project, sessionId: target, body: '还有哪些测试没写？' },
   })
-  await ask(main, '先问进度')
+  const uploadDir = join(temp, '个人', '.dsh-file-attachment')
+  mkdirSync(uploadDir)
+  const png = await page.screenshot({ clip: { x: 0, y: 0, width: 64, height: 64 } })
+  const upload = join(uploadDir, '截图 A.png')
+  writeFileSync(upload, png)
+  const images = (r) =>
+    r.messages.flatMap((m) => (Array.isArray(m.content) ? m.content.filter((c) => c.type === 'image') : []))
+  const firstImage = requests.length
+  await ask(main, '@"' + upload + '" 先问进度')
   await until(async () => (await snapshot()).drafts.find((d) => d.kind === 'message'), '单次消息')
   await click('刷新')
+  await page
+    .locator('.gw-draft')
+    .getByText(/随附图片 1 张/)
+    .waitFor()
   await click('确认发送')
   await until(
     () =>
       requests.some(
         (r) =>
+          !r.tools?.some((t) => t.name === 'assistant_draft') &&
           r.tools?.some((t) => t.name === 'web_fetch') &&
           JSON.stringify(r.messages).includes('还有哪些测试没写'),
       ),
     '目标收到单次消息',
   )
   assert.equal((await snapshot()).tasks.length, 0)
-  console.log('PASS 单次消息没有创建任务')
+  const imageCalls = requests.slice(firstImage)
+  const fromAssistant = imageCalls.find(
+    (r) => r.tools?.some((t) => t.name === 'assistant_draft') && images(r).length,
+  )
+  const toTarget = imageCalls.find(
+    (r) =>
+      !r.tools?.some((t) => t.name === 'assistant_draft') &&
+      JSON.stringify(r.messages).includes('还有哪些测试没写'),
+  )
+  assert(fromAssistant && toTarget)
+  assert.equal(images(toTarget).length, 1)
+  assert.deepEqual(images(toTarget), images(fromAssistant))
+  assert(!JSON.stringify(toTarget.messages).includes(uploadDir))
+  console.log('PASS 上传路径图片进入助理与目标模型请求，单次消息没有创建任务')
   model.commands.push({
     marker: '交办一次',
     tool: 'assistant_draft',
     args: { kind: 'task', workspaceId: project, sessionId: target, body: '补齐测试并回复结果' },
   })
-  await ask(main, '交办一次')
+  await rpc('session/prompt', {
+    sessionId: main,
+    mode: 'queue',
+    requestId: crypto.randomUUID(),
+    content: [
+      { type: 'text', text: '交办一次' },
+      { type: 'image', mediaType: 'image/png', data: png.toString('base64'), name: '原生.png' },
+    ],
+  })
   await until(async () => (await snapshot()).drafts.some((d) => d.kind === 'task'), '交办草稿')
   await click('刷新')
   await click('确认交办')
@@ -492,6 +551,8 @@ try {
         r.tools?.some((t) => t.name === 'web_fetch'),
     )
   assert.equal(sent().length, 1)
+  assert.equal(images(sent()[0]).length, 2)
+  console.log('PASS 原生图片进入跟踪任务，未重复转发上一轮图片')
   assert.doesNotMatch(JSON.stringify(sent()[0]), /蓝莓|assistant_search/)
   assert.equal(task.status, 'completed')
   console.log('PASS 目标会话收到一次脱离私有上下文的消息，根据该轮回复判定完成')
@@ -1061,6 +1122,7 @@ try {
       .slice(beforeAsk)
       .filter(
         (r) =>
+          !r.tools?.some((t) => t.name === 'assistant_draft') &&
           r.tools?.some((t) => t.name === 'web_fetch') &&
           JSON.stringify(r.messages.at(-1)).includes('请排查纸张数量'),
       )
@@ -1085,6 +1147,7 @@ try {
       .slice(startReadOnly)
       .filter(
         (r) =>
+          !r.tools?.some((t) => t.name === 'assistant_draft') &&
           r.tools?.some((t) => t.name === 'web_fetch') &&
           JSON.stringify(r.messages.at(-1)).includes(readOnly),
       )
@@ -1105,6 +1168,7 @@ try {
       .slice(startDemo)
       .filter(
         (r) =>
+          !r.tools?.some((t) => t.name === 'assistant_draft') &&
           r.tools?.some((t) => t.name === 'web_fetch') &&
           JSON.stringify(r.messages.at(-1)).includes(demoMessage),
       )

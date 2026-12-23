@@ -63,6 +63,7 @@ type Snapshot = {
     updatedAt?: number
   }[]
   drafts: {
+    images?: { name?: string }[]
     id: string
     kind: 'message' | 'task' | 'write' | 'forget' | 'project' | 'schedule'
     feedback?: string
@@ -1268,6 +1269,16 @@ function factory(require: (id: 'react') => typeof React) {
                       h('div', { className: 'gw-body' }, d.previous),
                     ),
                   h('div', { className: 'gw-body' }, d.body || '仅创建空会话'),
+                  d.images?.length
+                    ? h(
+                        'p',
+                        null,
+                        '随附图片 ' +
+                          d.images.length +
+                          ' 张 · ' +
+                          d.images.map((image, i) => image.name || '图片 ' + (i + 1)).join('、'),
+                      )
+                    : null,
                   h(
                     'p',
                     null,
@@ -1587,6 +1598,11 @@ function factory(require: (id: 'react') => typeof React) {
                     : value.mode === 'assistant'
                       ? '普通偏好、明确的原话交办和已授权的新项目可直接执行。删除、敏感内容或目标不清时保留草稿。'
                       : '新建项目、写记忆、发送消息和交办都需要在「任务」页确认。',
+                ),
+                h(
+                  'p',
+                  null,
+                  '私人助理也可使用标准模式的终端、文件和网络工具。这里的交办设置不限制原生工具，请在 DSH 中管理工具权限。',
                 ),
                 h(
                   'label',

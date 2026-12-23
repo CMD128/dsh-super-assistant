@@ -12,7 +12,7 @@ test('A3 非所有者和转发消息不能唤醒私人助理读取资料', async
         },
       },
     },
-    tools: { register() {} },
+    tools: { guard() {}, register() {} },
     agentPresets: { presetForSession: () => 'gw-assistant' },
     on(event, fn) {
       if (event === 'agent/pre-step') preStep = fn

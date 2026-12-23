@@ -1,3 +1,4 @@
+import { selectImages, type ImageRef } from './images.ts'
 import {
   reportMode,
   taskReportMode,
@@ -60,6 +61,19 @@ const settingsSchema = z.object({
   workspaces: z.array(z.object({ id, deliver: z.boolean(), read: z.boolean().optional() })),
 })
 const revision = z.number().int().nonnegative()
+const dimensions = z.object({ width: z.number().int().positive(), height: z.number().int().positive() })
+// Only the host admits these references. Tool arguments cannot supply IDs or paths.
+const imageSchema = dimensions.extend({
+  attachmentId: z
+    .string()
+    .min(1)
+    .transform((id) => id as ImageRef['attachmentId']),
+  mediaType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+  bytes: z.number().int().positive(),
+  name: z.string().optional(),
+  originalDimensions: dimensions.optional(),
+})
+
 const deliveryProposal = z.object({
   kind: z.enum(['message', 'task']),
   workspaceId: id,
@@ -73,6 +87,7 @@ export const recordSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('deliveryDraft'),
     draft: deliveryProposal.extend({
+      images: z.array(imageSchema).optional(),
       id,
       callerId: id,
       target: id,
@@ -157,7 +172,7 @@ type Transport = Partial<Pick<Delivery, 'scheduler'>> &
   >
 const proposal = z.discriminatedUnion('kind', [
   scheduleProposal,
-  deliveryProposal,
+  deliveryProposal.extend({ imageNumbers: z.string().optional() }),
   z.object({
     kind: z.literal('write'),
     source: id,
@@ -167,6 +182,7 @@ const proposal = z.discriminatedUnion('kind', [
   }),
   z.object({
     kind: z.literal('project'),
+    imageNumbers: z.string().optional(),
     projectName,
     parentDir: z.string().trim().min(1).optional(),
     brief: z.string().optional(),
@@ -186,6 +202,7 @@ type Draft = (
   title: string
   target: string
   body: string
+  images?: ImageRef[]
   reportMode?: Task['reportMode']
   edit?: PlanEdit
   previous?: string
@@ -195,6 +212,7 @@ const sameTarget = (a: Target, b: Target) =>
   a.sessionId === b.sessionId && a.start === b.start && a.inputId === b.inputId
 type DeliverySlot = { workspaceId: string; sessionId: string; createdId?: string; taskId?: string }
 export type OwnerTurn = {
+  images?: ImageRef[]
   targets?: Target[]
   taskId?: string
   text: string
@@ -543,7 +561,12 @@ export class Assistant {
       ...(presets ? { projectPresets: presets } : {}),
       workspaces: all.workspaces
         .filter((w) => allowed(w.id))
-        .map((w) => ({ ...w, deliver: allowed(w.id)!.deliver, read: allowed(w.id)!.read === true })),
+        .map((w) => ({
+          ...w,
+          deliver: allowed(w.id)!.deliver,
+          read: allowed(w.id)!.read === true,
+          ...(includePresets && allowed(w.id)!.read ? { path: this.transport.workspacePath(w.id) } : {}),
+        })),
       sessions: all.sessions.filter((s) => !s.assistant && allowed(s.workspaceId)),
     }
   }
@@ -644,6 +667,8 @@ export class Assistant {
     return this.control(
       { ref: targets[0], action: report ? 'report' : append ? 'append' : 'stop', body: append },
       callerId,
+      undefined,
+      turn.images,
     )
   }
   // A restart or a change to grants always disarms automatic cancellation.
@@ -920,6 +945,7 @@ export class Assistant {
     request: unknown,
     callerId?: string,
     automatic?: { guard: object; id: string; repeat: number },
+    images?: ImageRef[],
   ) {
     const { ref, action, body } = z
       .object({
@@ -956,12 +982,24 @@ export class Assistant {
       }
     }
     if (action === 'append' && !callerId) throw Error('请通过助理会话补充要求')
-    return this.transport.control(ref, action, allowed, callerId || settings.main, body, automatic?.repeat)
+    return this.transport.control(
+      ref,
+      action,
+      allowed,
+      callerId || settings.main,
+      body,
+      automatic?.repeat,
+      action === 'append' ? images : undefined,
+    )
   }
   // A model can select only a live turn observed during this owner request.
   async controlSession(callerId: string, turn: OwnerTurn, input: unknown) {
-    const { sessionId, action } = z
-      .object({ sessionId: id, action: z.enum(['stop', 'report', 'append']) })
+    const { sessionId, action, imageNumbers } = z
+      .object({
+        sessionId: id,
+        action: z.enum(['stop', 'report', 'append']),
+        imageNumbers: z.string().optional(),
+      })
       .parse(input)
     if (turn.consumed) throw Error('本轮已处理，请勿重复操作')
     const { revision, settings } = this.config()
@@ -1011,6 +1049,8 @@ export class Assistant {
     const result = await this.control(
       { ref: refs[0], action, body: action === 'append' ? text : undefined },
       callerId,
+      undefined,
+      action === 'append' ? selectImages(turn.images, imageNumbers) : undefined,
     )
     return { ...result, executed: true, sessionId }
   }
@@ -1180,6 +1220,7 @@ export class Assistant {
           sessionId,
           target,
           body: draft.body,
+          images: draft.images,
           reportMode: draft.reportMode,
           brief: draft.brief,
           title: draft.body.slice(0, 64),
@@ -1526,7 +1567,11 @@ export class Assistant {
         notice: '用户在询问停止能力或限制操作，未重新发送任务。',
       }
     const config = this.config()
+    const withImages =
+      request.kind === 'task' || request.kind === 'message' || (request.kind === 'project' && request.body)
+    const images = withImages ? selectImages(turn?.images, request.imageNumbers) : undefined
     const base = {
+      ...(images && { images }),
       id: randomUUID(),
       callerId,
       revision: config.revision,
@@ -1648,7 +1693,9 @@ export class Assistant {
                 d.workspaceId === request.workspaceId &&
                 d.sessionId === request.sessionId &&
                 d.callerId === callerId &&
-                d.body === request.body,
+                d.body === request.body &&
+                d.images?.length === images?.length &&
+                !d.images?.some((image, index) => image.attachmentId !== images?.[index].attachmentId),
             )
         if (
           request.replaceId &&
@@ -1709,6 +1756,7 @@ export class Assistant {
         const result = await this.controlSession(callerId, turn, {
           sessionId: current.sessionId,
           action: 'append',
+          imageNumbers: draft.imageNumbers,
         })
         if (result.executed) turn.taskId = current.id
         return { ...result, taskId: current.id }
@@ -1793,6 +1841,7 @@ export class Assistant {
       return {
         ...ref,
         item,
+        ...(images && { imageCount: images.length }),
         state: draft.kind === 'task' ? 'tracking' : draft.kind === 'message' ? 'sent' : 'saved',
         ...(draft.kind === 'task' ? { taskId: draft.id } : {}),
         target: draft.target,
@@ -1825,6 +1874,7 @@ export class Assistant {
       executed: false,
       state: 'pending_confirmation',
       target: draft.target,
+      ...(images && { imageCount: images.length }),
       notice: canFollowUp
         ? '仅生成草稿。说明目标和原文，用户下一轮可说「直接帮我问」或在任务页确认。'
         : needsReview
@@ -1956,6 +2006,7 @@ export class Assistant {
         sessionId,
         title: sessionId ? draft.title : newSessionTitle(draft),
         message,
+        images: draft.images,
         beforeSend,
         onDispatch,
       })

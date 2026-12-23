@@ -31,6 +31,7 @@ function setup(saved) {
     entries: () => rows.entries(),
   }
   const transport = {
+    workspacePath: (id) => '/projects/' + id,
     postResult: async () => {},
     presets: async () => [],
     contains: (workspaceId, id) =>
@@ -1223,7 +1224,7 @@ async function controlFixture() {
   const tools = new Map()
   registerTools({
     gwAssistant: { assistant: app },
-    tools: { register: (tool) => tools.set(tool.name, tool) },
+    tools: { guard() {}, register: (tool) => tools.set(tool.name, tool) },
     on(event, fn) {
       if (event === 'agent/pre-step') preStep = fn
     },
@@ -2132,12 +2133,17 @@ test('汇报轮能只读查询，不能采纳执行方的再次交办、项目�
   const { app, transport, ref } = await returnedTask({ reportMode: 'active', reportDelay: 0 })
   transport.prepareReport = async () => ({ id: 'receipt-id', after: 10, send: () => true })
   await app.supervise()
-  let step
+  let step, checkTool
   const agent = { session: { id: 'main' } }
   const tools = new Map()
   registerTools({
     gwAssistant: { assistant: app },
-    tools: { register: (t) => tools.set(t.name, t) },
+    tools: {
+      guard(fn) {
+        checkTool = fn
+      },
+      register: (t) => tools.set(t.name, t),
+    },
     on: (name, f) => {
       if (name === 'agent/pre-step') step = f
     },
@@ -2158,18 +2164,18 @@ test('汇报轮能只读查询，不能采纳执行方的再次交办、项目�
   const accepted = await run(input('receipt-id', 'a'))
   assert.equal(accepted.kind, 'enter')
   assert.match(accepted.messages.at(-1).content[0].text, /比对结束/)
+  assert.match(checkTool({ agent, name: 'bash' }), /自动汇报/)
+  assert.equal(checkTool({ agent, name: 'assistant_tasks' }), undefined)
   const call = (name) =>
-    tools
-      .get('assistant_' + name)
-      .execute(
-        {
-          draft: { kind: 'task' },
-          create_project: { projectName: 'x' },
-          schedule: { action: 'create' },
-          session_control: { sessionId: 'a', action: 'stop' },
-        }[name] ?? {},
-        { agent },
-      )
+    tools.get('assistant_' + name).execute(
+      {
+        draft: { kind: 'task' },
+        create_project: { projectName: 'x' },
+        schedule: { action: 'create' },
+        session_control: { sessionId: 'a', action: 'stop' },
+      }[name] ?? {},
+      { agent },
+    )
   assert((await call('tasks')).includes(ref.taskId))
   for (const name of ['draft', 'create_project', 'schedule', 'session_control'])
     await assert.rejects(call(name), /只读/)
@@ -2565,4 +2571,66 @@ test('草稿回归：重提交遇忙保留原稿，成功时原位转成任务',
   }
   assert.equal((await send()).taskId, draft.id)
   assert.deepEqual((await open().snapshot()).drafts, [])
+})
+
+test('同轮多图按目标选择，工具不能指定任意附件，后续纯文字不继承图片', async () => {
+  const { app, transport, a, b } = multiWorkspace()
+  const sent = []
+  transport.send = async ({ images, sessionId }) => {
+    sent.push(images?.map((i) => i.attachmentId))
+    return { sessionId, messageId: 'm' }
+  }
+  const turn = {
+    text: '甲看第二张，乙看第一张',
+    images: [{ attachmentId: 'first' }, { attachmentId: 'second' }],
+  }
+  await app.propose('main', { ...a, imageNumbers: '2' }, turn)
+  await app.propose('main', { ...b, imageNumbers: '1' }, turn)
+  await app.propose('main', { ...a, images: turn.images }, { text: '另问甲' })
+  await app.propose(
+    'main',
+    { ...b, imageNumbers: 'none' },
+    { ...turn, deliveries: undefined, consumed: false },
+  )
+  assert.deepEqual(sent, [['second'], ['first'], undefined, undefined])
+  await assert.rejects(app.propose('main', { ...a, imageNumbers: '2' }, { text: '查一下' }), /图片序号/)
+})
+
+test('图文交办保存后重新打开，确认仍发原图片', async () => {
+  const { open, transport, rows } = setup(settings)
+  const images = [{ attachmentId: 'test', width: 11, height: 13, bytes: 120, mediaType: 'image/png' }]
+  const order = { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查图片' }
+  const { id } = await open().propose('main', order, { text: '检查图片', images })
+  const { recordSchema } = await import('../src/assistant.ts')
+  rows.set(id, recordSchema.parse(JSON.parse(JSON.stringify(rows.get(id)))))
+  await open().save({ settings, revision: 1 })
+  const sent = []
+  transport.send = async (r) => {
+    sent.push(r.images)
+    const ref = { sessionId: 'a', messageId: 'm' }
+    await r.beforeSend(ref)
+    r.onDispatch()
+    return ref
+  }
+  await open().submit(id)
+  assert.deepEqual(sent, [images])
+  assert.deepEqual((await open().snapshot()).drafts, [])
+})
+
+test('同一目标同一文字但不同图片的草稿分别保留', async () => {
+  const { open } = setup(settings)
+  for (const attachmentId of ['first', 'second']) {
+    await open().propose(
+      'main',
+      { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '检查图片' },
+      {
+        text: '检查图片',
+        images: [{ attachmentId, width: 11, height: 13, bytes: 120, mediaType: 'image/png' }],
+      },
+    )
+  }
+  assert.deepEqual((await open().snapshot()).drafts.map((d) => d.images[0].attachmentId).sort(), [
+    'first',
+    'second',
+  ])
 })
