@@ -2,9 +2,12 @@
 
 在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的一个主会话里，把任务交给不同工作区，跟踪进度，在原会话收到结果。Markdown 笔记保存在你选定的目录里。
 
-**0.8.0-alpha.4.2 开发版** · [安装与使用](USAGE.md) · [English](#english) · [MIT](LICENSE)
+**0.8.0-alpha.5 开发版** · [安装与使用](USAGE.md) · [English](#english) · [MIT](LICENSE)
 
 ## 本版变化
+
+- **会话内查看交办。** 点 DSH 顶部的会话面板，在「共享任务」旁查看「助理交办」。点任务原地展开，保留输入框草稿。只在点「进入会话」时跳转。[面板说明](USAGE.md#会话面板)
+- **免打扰与定期汇报。** 可选每日或每周汇报，夜间延后未读结果，执行失败与需要你处理的提醒可分别放行。默认设置不变。[设置方法](USAGE.md#免打扰与定期汇报)
 
 - **单项预算和受阻提示。** 例如「【预算 15分钟 3轮】给校对会话创建目标：核对首页并列出依据」。连续三轮只报告相同阻碍时，助理核对目标归属后暂停。看板也会标出长时间等待审批或输入的任务。[单项设置](USAGE.md#为单项任务设预算)
 - **持续推进与补证。** 在主会话管理 DSH 原生 Goal。普通交办缺少明确要求的验证依据时可有限补问。次数、时限和工作区默认方式均可设置，详见[跟进设置](USAGE.md#跟进与原生目标)。
@@ -70,6 +73,8 @@ npm pack --ignore-scripts
 DSH Super Assistant is a personal assistant plugin for DeepSeek Harness Web. Delegate tasks across workspaces, monitor progress, receive results in the originating conversation, and search Markdown notes. The interface is primarily in Chinese.
 
 The preview includes the stock DSH standard tools plus 14 assistant tools. DSH session permissions govern shell and file access independently of the plugin workspace list. Images attached to a request are forwarded by default to image-capable destinations.
+
+The development build adds a read-only section to the native session panel. Quiet hours and daily or weekly reports are optional.
 
 In unrestricted mode, a single request can assign tasks across workspaces. You can follow up on a finished task while its result awaits review, or pause a specific task by its receipt number. Concurrent work in the same workspace is opt-in. Automatic reports use additional model quota. Select card or board-only feedback in settings to opt out.
 

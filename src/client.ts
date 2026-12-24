@@ -1,6 +1,10 @@
 import { followDefaults } from './follow-defaults.ts'
 // DSH provides the React instance and resolves browser plugins by their package name.
 import type * as React from 'react'
+import type {
+  SessionPanelActivities,
+  SessionPanelActivityItem,
+} from '@deepseek-ai/dsh-client-ui-session-panel/client'
 import { css } from './styles.ts'
 
 type Source = { id: string; path: string; writable: boolean }
@@ -9,7 +13,9 @@ type Member = { workspaceId: string; sessionId?: string }
 type Settings = {
   briefing?: { mode: 'manual' | 'changes' | 'daily' | 'weekly'; time: string; day: number }
   groups?: { name: string; members: Member[] }[]
-  reportMode?: 'active' | 'card' | 'board'
+  reportMode?: 'active' | 'digest' | 'card' | 'board'
+  digest?: { time: string; day?: number }
+  quietHours?: { start: string; end: string; failures: boolean; decisions: boolean }
   followUp?: { minutes: number; automatic: number; questions: number }
   reportDelay?: number
   autoSummary?: boolean
@@ -104,6 +110,7 @@ type Snapshot = {
     live?: Feed['tasks'][number]['live']
     ai?: string
     reportStatus?: 'spoken' | 'fallback'
+    remindAt?: number
     reportProgress?: 'queued' | 'waiting'
     canHide: boolean
     summary: string
@@ -1256,7 +1263,18 @@ function factory(require: (id: 'react') => typeof React) {
                 h(
                   'span',
                   { className: 'gw-place' },
-                  task.reportProgress === 'queued' ? '等待回传给助理' : '回传中，等待助理答复',
+                  task.reportProgress === 'waiting'
+                    ? '回传中，等待助理答复'
+                    : task.remindAt && task.remindAt > Date.now() + 60000
+                      ? '预计 ' +
+                        new Date(task.remindAt).toLocaleString('zh-CN', {
+                          month: 'numeric',
+                          day: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        }) +
+                        ' 汇报'
+                      : '等待回传给助理',
                 ),
               h(
                 'span',
@@ -1600,6 +1618,8 @@ function factory(require: (id: 'react') => typeof React) {
         const value = edit?.settings ?? (fresh ? recommended(initial) : initial)
         const groups = value.groups ?? []
         const limits = value.followUp ?? followDefaults
+        const digest = value.digest ?? { time: '09:00' }
+        const quiet = value.quietHours
         const frequency = value.briefing ?? { mode: 'manual' as const, day: 1, time: '09:00' }
         const project = value.projects
         const change = (patch: Partial<Settings>) => {
@@ -1656,6 +1676,7 @@ function factory(require: (id: 'react') => typeof React) {
             {
               onSubmit(e: React.FormEvent) {
                 e.preventDefault()
+                if (quiet && quiet.start === quiet.end) return setNotice('免打扰开始和结束时间不能相同')
                 void run('save', {
                   settings: value,
                   keepSchedules: revokedPlans.length > 0 && keepSchedules,
@@ -1993,6 +2014,7 @@ function factory(require: (id: 'react') => typeof React) {
                       change({ reportMode: e.target.value as Settings['reportMode'] }),
                   },
                   h('option', { value: 'active' }, '助理主动汇报'),
+                  h('option', { value: 'digest' }, '定期汇报'),
                   h('option', { value: 'card' }, '卡片回执'),
                   h('option', { value: 'board' }, '仅看板'),
                 ),
@@ -2024,28 +2046,131 @@ function factory(require: (id: 'react') => typeof React) {
                       ),
                       h('p', null, '等待期间的结果一起汇报。失败或需要你处理时不等待。'),
                     )
-                  : value.reportMode === 'board'
-                    ? h('p', null, '仅在任务看板查看结果。')
-                    : h(
+                  : value.reportMode === 'digest'
+                    ? h(
                         Fragment,
                         null,
                         h(
                           'label',
                           null,
+                          '汇报日期',
+                          h(
+                            'select',
+                            {
+                              'aria-label': '汇报日期',
+                              value: digest.day ?? '',
+                              onChange: (e: React.ChangeEvent<HTMLSelectElement>) =>
+                                change({
+                                  digest: {
+                                    ...digest,
+                                    day: e.target.value === '' ? undefined : Number(e.target.value),
+                                  },
+                                }),
+                            },
+                            h('option', { value: '' }, '每天'),
+                            ...Array.from('日一二三四五六').map((day, i) =>
+                              h('option', { key: i, value: i }, '每周' + day),
+                            ),
+                          ),
+                        ),
+                        h(
+                          'label',
+                          null,
+                          '汇报时间',
                           h('input', {
-                            type: 'checkbox',
-                            checked: !!value.autoSummary,
+                            type: 'time',
+                            required: true,
+                            'aria-label': '汇报时间',
+                            value: digest.time,
                             onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
-                              change({ autoSummary: e.target.checked }),
+                              change({ digest: { ...digest, time: e.target.value } }),
                           }),
-                          '卡片附带 AI 总结',
                         ),
                         h(
                           'p',
                           null,
-                          '原始回执始终保留。开启后将每项可读任务的标题和结果摘要交给默认模型，额外消耗额度。',
+                          '按 DSH 主机时间汇总新交办的普通结果。异常先报。由发起助理用当前模型回复，消耗额度。没有新结果时跳过。',
                         ),
+                      )
+                    : value.reportMode === 'board'
+                      ? h('p', null, '仅在任务看板查看结果。')
+                      : h(
+                          Fragment,
+                          null,
+                          h(
+                            'label',
+                            null,
+                            h('input', {
+                              type: 'checkbox',
+                              checked: !!value.autoSummary,
+                              onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                                change({ autoSummary: e.target.checked }),
+                            }),
+                            '卡片附带 AI 总结',
+                          ),
+                          h(
+                            'p',
+                            null,
+                            '原始回执始终保留。开启后将每项可读任务的标题和结果摘要交给默认模型，额外消耗额度。',
+                          ),
+                        ),
+              ),
+              h(
+                'div',
+                { className: 'gw-block gw-project-fields' },
+                h('h3', null, '免打扰'),
+                h(
+                  'label',
+                  null,
+                  h('input', {
+                    type: 'checkbox',
+                    checked: !!quiet,
+                    onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                      change({
+                        quietHours: e.target.checked
+                          ? { start: '22:00', end: '07:30', failures: true, decisions: true }
+                          : undefined,
+                      }),
+                  }),
+                  '启用免打扰',
+                ),
+                quiet &&
+                  h(
+                    Fragment,
+                    null,
+                    ...(['start', 'end'] as const).map((key, i) =>
+                      h(
+                        'label',
+                        { key },
+                        i ? '免打扰结束' : '免打扰开始',
+                        h('input', {
+                          type: 'time',
+                          required: true,
+                          value: quiet[key],
+                          onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                            change({ quietHours: { ...quiet, [key]: e.target.value } }),
+                        }),
                       ),
+                    ),
+                    ...(['failures', 'decisions'] as const).map((key, i) =>
+                      h(
+                        'label',
+                        { key },
+                        h('input', {
+                          type: 'checkbox',
+                          checked: quiet[key],
+                          onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                            change({ quietHours: { ...quiet, [key]: e.target.checked } }),
+                        }),
+                        i ? '需要我处理时仍提醒' : '执行失败时仍提醒',
+                      ),
+                    ),
+                  ),
+                h(
+                  'p',
+                  null,
+                  '按 DSH 主机时间延后主动汇报，支持跨午夜。结束后合并汇报未读结果。看板、卡片和首页简报照常更新。',
+                ),
               ),
               h(
                 'div',
@@ -2715,6 +2840,80 @@ function factory(require: (id: 'react') => typeof React) {
       !needsAction(t) && ['pending', 'running', 'delivered'].includes(t.status)
     const needsAction = (t: TaskState) =>
       !!t.live?.alert || t.status === 'blocked' || (t.status === 'review' && !t.answered)
+    // Keep the native activity on the same authorization, expiry and update stream as the monitor.
+    const panelId = 'gw-assistant-tasks'
+    const panelStates: Record<Feed['tasks'][number]['status'], SessionPanelActivityItem['status']> = {
+      pending: 'waiting',
+      delivered: 'waiting',
+      running: 'running',
+      blocked: 'attention',
+      failed: 'failed',
+      review: 'attention',
+      partial: 'attention',
+      completed: 'done',
+      closed: 'done',
+      cancelled: 'canceled',
+    }
+    ctx.inject(
+      ['sessionPanelActivities'],
+      (scope: { sessionPanelActivities: SessionPanelActivities; effect: (fn: () => () => void) => void }) => {
+        scope.effect(() =>
+          scope.sessionPanelActivities.register({
+            id: panelId,
+            order: 260,
+            showOnIsland: false,
+            title: () => '助理交办',
+            observe: (sessionId) => {
+              let previous: Feed | undefined
+              let items: SessionPanelActivityItem[] = []
+              return {
+                subscribe,
+                getSnapshot: () => {
+                  const next = feed?.callerId === sessionId ? feed : undefined
+                  if (previous !== next) {
+                    previous = next
+                    items =
+                      next?.tasks
+                        .filter((t) => t.panelTarget)
+                        .map((t) => ({
+                          id: t.id,
+                          status: t.live?.alert ? 'attention' : panelStates[t.status],
+                          text: t.title + ' · ' + t.workspace,
+                          time: states[t.status],
+                          action: { kind: 'expand' },
+                          details: {
+                            title: t.title,
+                            statusText: states[t.status],
+                            description: [t.workspace + ' / ' + t.panelTarget, t.summary],
+                          },
+                        })) ?? []
+                  }
+                  return items
+                },
+              }
+            },
+          }),
+        )
+      },
+    )
+    function PanelTask({ itemId }: { itemId: string }) {
+      const value = useFeed()
+      if (typeof value === 'string' || value.callerId !== right.mounted.getSnapshot()) return null
+      const task = value.tasks.find((t) => t.id === itemId && t.panelTarget)
+      if (!task) return null
+      return h(
+        'div',
+        { className: 'gw-panel-detail' },
+        h('strong', null, task.title),
+        h('div', null, task.workspace + ' / ' + task.panelTarget + ' · ' + states[task.status]),
+        task.summary !== task.title && h('p', null, task.summary),
+        task.live?.activity && h('p', null, task.live.activity),
+        task.sessionId !== value.callerId &&
+          h('button', { type: 'button', onClick: () => open(task.sessionId) }, '进入会话'),
+      )
+    }
+    const detailSlot = 'conversation.session.panel.activity.item.content'
+    ctx.slots.inject(detailSlot, () => ctx.slots.register({ name: detailSlot, key: panelId }, PanelTask))
     type MonitorProps = Pick<PageProps, 'renderFactorySlot'> & { sessionId: string; close?: () => void }
     function FloatingMonitor({ sessionId, renderFactorySlot }: MonitorProps) {
       const mounted = useSyncExternalStore(right.mounted.subscribe, right.mounted.getSnapshot)
@@ -2735,7 +2934,8 @@ function factory(require: (id: 'react') => typeof React) {
       const drawer = useRef<HTMLDialogElement>(null)
       const value = useFeed()
       const assistant = useSyncExternalStore(subscribeMain, () => !main && mainStatus(sessionId) === 'ready')
-      const active = mounted === sessionId && (!!current || assistant)
+      const visible = mounted === sessionId
+      const active = visible && (!!current || assistant)
       const [expanded, setExpanded] = useState(false)
       const compact = sessionId !== current && !expanded
       useEffect(() => {
@@ -2761,7 +2961,8 @@ function factory(require: (id: 'react') => typeof React) {
         }
       }, [active, desktop, sessionId])
       useEffect(() => {
-        if (!active) return
+        // An ordinary recipient can still have deliveries when the main binding is cleared.
+        if (!visible) return
         let stopped = false,
           loading = false,
           dirty = false
@@ -2836,8 +3037,9 @@ function factory(require: (id: 'react') => typeof React) {
           window.clearTimeout(timer)
           window.clearTimeout(expiry)
           feed = undefined
+          listeners.forEach((fn) => fn())
         }
-      }, [active, sessionId, current, compact])
+      }, [visible, sessionId, current, compact])
       const from = trip?.target === sessionId && mounted === sessionId ? trip.from : undefined
       if (!active && !from) return null
       const waiting = typeof value === 'string' ? 0 : value.drafts + value.tasks.filter(needsAction).length

@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-export const reportMode = z.enum(['active', 'card', 'board'])
+export const reportMode = z.enum(['active', 'digest', 'card', 'board'])
 export const taskReportMode = reportMode.or(z.enum(['errors', 'daily']))
 type Mode = z.infer<typeof taskReportMode>
 
@@ -37,13 +37,17 @@ export function reportTime(
   urgent: boolean,
   delay: number,
   time: string,
-  now = Date.now(),
+  schedule?: z.infer<typeof digest>,
 ) {
-  if (mode === 'daily') {
+  const now = Date.now()
+  if (mode === 'daily' || (mode === 'digest' && !urgent)) {
+    const atTime = mode === 'daily' ? time : (schedule?.time ?? '09:00')
+    const day = mode === 'digest' ? schedule?.day : undefined
     const at = new Date(now)
-    const [hour, minute] = time.split(':').map(Number)
+    const [hour, minute] = atTime.split(':').map(Number)
     at.setHours(hour, minute, 0, 0)
     if (at.getTime() <= now) at.setDate(at.getDate() + 1)
+    if (day !== undefined) at.setDate(at.getDate() + ((day - at.getDay() + 7) % 7))
     return at.getTime()
   }
   return now + (urgent ? 0 : delay * 1000)
@@ -61,4 +65,39 @@ export function conclusion(text: string) {
   const step = /^\[?\d+\s*\/\s*\d+\]?\s*(?:已完成|完成|已|阶段|进度|[:：])/u
   if (step.test(lines[0])) return lines.findLast((line) => !step.test(line)) ?? lines.at(-1)!
   return text.split('\n')[0]
+}
+
+const timeOfDay = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/)
+export const digest = z.object({ time: timeOfDay, day: z.number().int().min(0).max(6).optional() })
+export const quietHours = z
+  .object({
+    start: timeOfDay,
+    end: timeOfDay,
+    failures: z.boolean(),
+    decisions: z.boolean(),
+  })
+  .refine((v) => v.start !== v.end, '免打扰开始和结束时间不能相同')
+
+type QuietHours = z.infer<typeof quietHours>
+type Receipt = { status: string; answered?: boolean; warning?: string; reportAt?: number }
+
+export function needsDecision(task: Receipt) {
+  return task.status === 'blocked' || (task.status === 'review' && !task.answered) || !!task.warning
+}
+
+// The host clock owns both the schedule and the quiet interval [start, end).
+export function quietUntil(task: Receipt, hours: QuietHours | undefined, at = Date.now()) {
+  if (!hours || (task.status === 'failed' ? hours.failures : hours.decisions && needsDecision(task))) return
+  const date = new Date(at)
+  const time = [date.getHours(), date.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':')
+  const overnight = hours.start > hours.end
+  if (overnight ? time >= hours.end && time < hours.start : time < hours.start || time >= hours.end) return
+  const [hour, minute] = hours.end.split(':').map(Number)
+  if (overnight && time >= hours.start) date.setDate(date.getDate() + 1)
+  date.setHours(hour, minute, 0, 0)
+  return date.getTime()
+}
+
+export function reminderTime(task: Receipt, hours: QuietHours | undefined, now = Date.now()) {
+  return quietUntil(task, hours, Math.max(now, task.reportAt ?? 0)) ?? task.reportAt
 }

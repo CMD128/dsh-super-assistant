@@ -85,7 +85,9 @@ async function rpc(method, request = {}) {
             args:
               method === 'schedule/catalog'
                 ? {}
-                : method === 'commands/execute' || method.startsWith('goals/')
+                : method === 'commands/execute' ||
+                    method.startsWith('goals/') ||
+                    method === 'agentTeams/setEnabled'
                   ? request
                   : { request },
           },
@@ -1287,6 +1289,9 @@ try {
   await (
     await import('./scheduled-memory.mjs')
   ).scheduledMemory({ workspace, create, rpc, ask, model, snapshot, until, requests })
+  await (
+    await import('./panel.mjs')
+  ).panel({ workspace, create, rpc, ask, model, snapshot, until, requests, page })
   await (await import('./goal.mjs')).goal({ workspace, create, rpc, ask, model, snapshot, until, requests })
   await (await import('./ownership.mjs')).ownership({ workspace, create, rpc, ask, model, snapshot, until })
   await (

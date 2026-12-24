@@ -24,6 +24,11 @@ import {
   reportMode,
   taskReportMode,
   reportTime,
+  digest,
+  quietHours,
+  quietUntil,
+  reminderTime,
+  needsDecision,
   preference,
   withoutQuietRequest,
   conclusion,
@@ -80,6 +85,8 @@ const settingsSchema = z.object({
   briefing: cadence.optional(),
   groups: z.array(z.object({ name: id.max(60), members: z.array(pinSchema) })).optional(),
   reportMode: reportMode.optional(),
+  quietHours: quietHours.optional(),
+  digest: digest.optional(),
   reportDelay: z.number().int().min(0).max(300).optional(),
   autoSummary: z.boolean().optional(),
   parallelSessions: z.boolean().optional(),
@@ -451,10 +458,11 @@ function acknowledge(row: Task): Task {
     ...(cancel ? { chatPending: false, wake: undefined } : {}),
   })
 }
-function reportProgress(t: Task) {
+function reportProgress(t: Task, hours: z.infer<typeof quietHours> | undefined) {
   if (t.reportStatus) return
-  if (t.wake) return 'waiting'
-  if (t.chatPending && t.reportMode && t.reportMode !== 'card') return 'queued'
+  if (t.wake) return { reportProgress: 'waiting' as const }
+  if (t.chatPending && t.reportMode && t.reportMode !== 'card')
+    return { reportProgress: 'queued' as const, remindAt: reminderTime(t, hours) }
 }
 
 function hideAt(t: Task, delay: 'now' | 'hour' | 'day' | 'never' = 'hour') {
@@ -1103,6 +1111,7 @@ export class Assistant {
         t.callerId !== caller ||
         t.reportMode === 'board' ||
         t.wake?.id === inputId ||
+        quietUntil(t, this.config().settings.quietHours) ||
         !this.canAccess(t, true) ||
         receiptFlags(t, this.config().settings.autoHide).hidden
       )
@@ -1194,7 +1203,13 @@ export class Assistant {
             : row,
         )
       }
-      if (this.reportBatch(callerId, id).length === batch.length && prepared.send()) return
+      const current = this.reportBatch(callerId, id)
+      if (
+        current.length === batch.length &&
+        !current.some((row) => quietUntil(row, this.config().settings.quietHours)) &&
+        prepared.send()
+      )
+        return
       for (const t of batch)
         await this.changeTask(t.id, (row) =>
           row.wake?.id === id ? { ...row, wake: undefined, chatPending: true } : row,
@@ -1418,9 +1433,13 @@ export class Assistant {
     }
     for (const batch of batches.values()) {
       const now = Date.now()
-      const ready = batch.filter(
-        (t) => (t.reportMode !== 'daily' && !t.retryCount) || (t.reportAt ?? 0) <= now,
-      )
+      const hours = this.config().settings.quietHours
+      const ready = batch.filter((t) => {
+        if (quietUntil(t, hours, now)) return false
+        // Only the short coalescing window can end early when another result is due.
+        const scheduled = t.reportMode === 'daily' || t.reportMode === 'digest' || t.retryCount
+        return !scheduled || (t.reportAt ?? 0) <= now
+      })
       if (ready.some((t) => (t.reportAt ?? 0) <= now)) await this.wakeAssistant(ready.reverse().slice(0, 12))
     }
     for (const task of tasks) {
@@ -2721,14 +2740,10 @@ export class Assistant {
         !finished(row.status)
       )
         due = Math.min(due, row.goal.deadline)
-      if (
-        row.kind === 'task' &&
-        row.chatPending &&
-        row.reportAt &&
-        row.reportAt > now &&
-        this.canAccess(row, true)
-      )
-        due = Math.min(due, row.reportAt)
+      if (row.kind === 'task' && row.chatPending && row.reportAt !== undefined && this.canAccess(row, true)) {
+        const at = reminderTime(row, this.config().settings.quietHours, now)
+        if (at !== undefined && at > now) due = Math.min(due, at)
+      }
     }
     return due
   }
@@ -2861,10 +2876,11 @@ export class Assistant {
           (warning ||
             ['completed', 'partial', 'cancelled', 'failed', 'review', 'blocked'].includes(update.status))
         const urgent =
-          !!warning ||
-          ['failed', 'blocked', 'cancelled'].includes(update.status) ||
-          (update.status === 'review' && !update.answered)
-        const proactive = current.reportMode && ['active', 'errors', 'daily'].includes(current.reportMode)
+          update.status === 'failed' ||
+          update.status === 'cancelled' ||
+          needsDecision({ status: update.status, answered: update.answered, warning })
+        const proactive =
+          current.reportMode && ['active', 'errors', 'daily', 'digest'].includes(current.reportMode)
         const settings = this.config().settings
         const receipt = notify ? (current.receipt ?? 0) + 1 : current.receipt
         return {
@@ -2887,6 +2903,7 @@ export class Assistant {
                   urgent,
                   settings.reportDelay ?? 15,
                   settings.briefing?.time ?? '09:00',
+                  settings.digest,
                 )
               : undefined,
           wake: undefined,
@@ -3133,9 +3150,12 @@ export class Assistant {
         update: (step?.content || update)?.slice(0, 160),
       })
     }
+    const targets = new Map(rows.filter((s) => s.read).map((s) => [s.id, s.title || '未命名会话']))
     const tasks = (await this.tasks())
       .map((t) => ({
         id: t.id,
+        panelTarget:
+          t.callerId === callerId || t.sessionId === callerId ? targets.get(t.sessionId) : undefined,
         title: t.title,
         sessionId: t.sessionId,
         status: t.status,
@@ -3302,7 +3322,7 @@ export class Assistant {
         questionLimit: t.follow ? questionLimit(t.follow, settings.followUp) : undefined,
         summary: t.syncError ?? summary(t),
         canHide: finished(t.status),
-        reportProgress: reportProgress(t),
+        ...reportProgress(t, settings.quietHours),
         hideAt: hideAt(t, settings.autoHide),
       })),
       drafts: [...this.pendingDrafts().values()],

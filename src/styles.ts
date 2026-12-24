@@ -1,5 +1,9 @@
 // Keep the workbench inside its host panel. The settings dialog owns its own scroll.
 export const css = `
+.gw-panel-detail {overflow-wrap:anywhere; font-size:13px; line-height:1.55; padding:4px 6px 6px; color:var(--dsw-alias-label-secondary,#626774)}
+.gw-panel-detail strong {color:var(--dsw-alias-label-primary,#1b1f2a)}
+.gw-panel-detail p {margin:5px 0}
+.gw-panel-detail button {font:inherit; background:none; border:0; padding:4px 0; color:var(--dsw-alias-link,#365ec9); cursor:pointer}
 .gw-assist .gw-schedules .gw-plan {padding:10px 0; border-top:1px solid var(--gw-line); flex-wrap:wrap; gap:6px 16px}
 .gw-assist .gw-plan small {display:block; color:var(--gw-muted); margin:2px 0 0}
 .gw-assist .gw-plan span:last-child {font-variant-numeric:tabular-nums; font-size:13px}

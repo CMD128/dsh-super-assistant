@@ -3684,3 +3684,234 @@ test('宿主遇到账户错误已解除续行时仍解释原因，不能重新�
   assert.match(task.detail, /未激活/)
   assert.doesNotMatch(task.detail, /助理已暂停/)
 })
+
+const quietHours = { start: '22:00', end: '07:30', failures: true, decisions: true }
+test('跨午夜免打扰保留状态和回执，重启后同一发起助理只收一批，结束边界可发送', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 23, 23, 58).getTime() })
+  const { open, transport } = setup({
+    ...settings,
+    reportMode: 'active',
+    quietHours,
+    workspaces: [...settings.workspaces, { id: 'w2', read: true, deliver: true }],
+  })
+  transport.send = async ({ sessionId, beforeSend }) => beforeSend({ sessionId, messageId: 'm' + sessionId })
+  transport.inspect = async () => ({ status: 'completed', detail: '已完成核实，10 项测试通过' })
+  const calls = []
+  transport.prepareReport = async (caller, sender, n) => ({
+    id: 'wake',
+    after: 1,
+    send: () => {
+      calls.push([caller, n])
+      return true
+    },
+  })
+  transport.reportOutcome = async () => 'spoken'
+  const app = open()
+  for (const [workspaceId, sessionId] of [
+    ['w1', 'a'],
+    ['w2', 'b'],
+  ]) {
+    await app.submit(
+      (await app.propose('main', { kind: 'task', workspaceId, sessionId, body: '检查文件' })).id,
+    )
+    await app.supervise()
+    t.mock.timers.tick(120000)
+  }
+  assert.deepEqual(calls, [])
+  const fresh = open()
+  const release = new Date(2026, 11, 24, 7, 30).getTime()
+  assert.equal(fresh.nextReportTime(), release)
+  assert((await fresh.snapshot()).tasks.every((t) => t.status === 'completed' && t.remindAt === release))
+  t.mock.timers.tick(release - Date.now() - 1)
+  await fresh.supervise()
+  assert.deepEqual(calls, [])
+  t.mock.timers.tick(1)
+  await Promise.all([fresh.supervise(), fresh.supervise()])
+  await open().supervise()
+  assert.deepEqual(calls, [['main', 2]])
+})
+
+test('免打扰只放行启用的紧急类型，紧急批次不夹带被延迟的回执和标题', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 24, 10).getTime() })
+  for (const [status, failures, decisions, expected] of [
+    ['failed', true, false, 1],
+    ['failed', false, true, 0],
+    ['blocked', true, false, 0],
+    ['blocked', false, true, 1],
+    ['cancelled', true, true, 0],
+    ['review', false, true, 1],
+  ]) {
+    const { app, transport, a, b } = multiWorkspace({
+      reportMode: 'active',
+      quietHours: { start: '10:00', end: '12:30', failures, decisions },
+    })
+    const batches = []
+    transport.prepareReport = async (caller, sender, n) => ({
+      id: 'wake',
+      after: 0,
+      send: () => {
+        batches.push([sender, n])
+        return true
+      },
+    })
+    transport.inspect = async (id) =>
+      id === 'a' ? { status, detail: '异常' } : { status: 'completed', detail: '普通结果' }
+    for (const target of [a, b]) await app.propose('main', target, { text: '交办' + target.body })
+    await app.supervise()
+    assert.equal(batches.length, expected, status)
+    if (expected) assert.deepEqual(batches, [['a', 1]])
+  }
+  const { app, transport, a, b } = multiWorkspace({
+    reportMode: 'active',
+    quietHours: { start: '10:00', end: '12:30', failures: true, decisions: false },
+  })
+  transport.prepareReport = async () => ({ id: 'wake', after: 0, send: () => true })
+  transport.inspect = async (id) => ({ status: id === 'a' ? 'failed' : 'blocked', detail: '异常' })
+  for (const target of [a, b]) await app.propose('main', target, { text: '交办' + target.body })
+  await app.supervise()
+  assert(!app.reportContext('main', 'wake', 'a').includes(b.body))
+})
+
+test('定期汇报按宿主星期与时间合并，异常先报且不提前带走普通结果', async (t) => {
+  const start = new Date(2026, 11, 24, 9)
+  t.mock.timers.enable({ apis: ['Date'], now: start.getTime() })
+  for (const [day, days] of [
+    [undefined, 1],
+    [start.getDay(), 7],
+    [0, 3],
+  ]) {
+    const { app, transport, a, b } = multiWorkspace()
+    const config = {
+      ...settings,
+      mode: 'unrestricted',
+      reportMode: 'digest',
+      digest: { time: '09:00', day },
+      workspaces: [...settings.workspaces, { id: 'w2', read: true, deliver: true }],
+    }
+    await app.save({ settings: config, revision: 1 })
+    const calls = []
+    transport.prepareReport = async (caller, sender, n) => ({
+      id: 'wake' + sender,
+      after: 0,
+      send: () => {
+        calls.push([sender, n])
+        return true
+      },
+    })
+    transport.reportOutcome = async () => 'spoken'
+    transport.inspect = async (id) => ({ status: id === 'b' ? 'blocked' : 'completed', detail: '检查结果' })
+    for (const target of [a, b]) await app.propose('main', target, { text: '交办' + target.body })
+    await app.supervise()
+    assert.deepEqual(calls, [['b', 1]])
+    const due = new Date(2026, 11, 24 + days, 9).getTime()
+    assert.equal(app.nextReportTime(), due)
+    t.mock.timers.setTime(due - 1)
+    await app.supervise()
+    assert.deepEqual(calls, [['b', 1]])
+    t.mock.timers.tick(1)
+    await app.supervise()
+    await app.supervise()
+    assert.deepEqual(calls, [
+      ['b', 1],
+      ['a', 1],
+    ])
+    t.mock.timers.setTime(start.getTime())
+  }
+})
+test('免打扰中已读或撤权后不补发，准备汇报期间启用免打扰可延后', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 24, 23).getTime() })
+  const config = { ...settings, reportMode: 'active', reportDelay: 0 }
+  for (const path of ['ack', 'revoke', 'release']) {
+    const { app, transport, ref } = await returnedTask(config)
+    let sends = 0
+    transport.prepareReport = async () => {
+      await app.save({ revision: 1, settings: { ...config, quietHours } })
+      return {
+        id: 'wait',
+        after: 1,
+        send: () => {
+          sends++
+          return true
+        },
+      }
+    }
+    await app.supervise()
+    assert.equal(sends, 0)
+    assert.equal(app.nextReportTime(), new Date(2026, 11, 25, 7, 30).getTime())
+    if (path === 'ack') await app.ack(ref)
+    if (path === 'revoke') await app.save({ revision: 2, settings: { ...config, workspaces: [] } })
+    if (path === 'release') await app.save({ revision: 2, settings: config })
+    transport.prepareReport = async () => ({
+      id: 'wake',
+      after: 1,
+      send: () => {
+        sends++
+        return true
+      },
+    })
+    await app.supervise()
+    assert.equal(sends, path === 'release' ? 1 : 0)
+    assert.equal(app.nextReportTime(), Infinity)
+  }
+  const { app } = await returnedTask()
+  await assert.rejects(
+    app.save({ revision: 1, settings: { ...config, quietHours: { ...quietHours, end: '22:00' } } }),
+    /不能相同/,
+  )
+})
+test('原生面板只包含发起或接收的可读交办，已读、隐藏、撤权同步移除', async () => {
+  const { app, transport, a, b } = multiWorkspace({ reportMode: 'board' })
+  transport.inspect = async () => ({ status: 'completed', detail: '检查通过' })
+  for (const target of [a, b]) await app.propose('main', target, { text: '交办' + target.body })
+  const panel = async (id) =>
+    (await app.monitor(true, id)).tasks
+      .filter((t) => t.panelTarget)
+      .map((t) => t.panelTarget)
+      .sort()
+  assert.deepEqual(await panel('main'), ['测试', '私聊'])
+  assert.deepEqual(await panel('a'), ['测试'])
+  assert.deepEqual(await panel('b'), ['私聊'])
+  assert.deepEqual(await panel('other'), [])
+  const [task] = (await app.tasks()).filter((t) => t.sessionId === 'a')
+  await app.setHidden({ taskId: task.id, hidden: true })
+  assert.deepEqual(await panel('a'), [])
+  await app.save({ revision: 1, settings: { ...settings, workspaces: [] } })
+  assert.deepEqual(await panel('main'), [])
+  const { app: second, ref } = await returnedTask()
+  assert.equal((await second.monitor(false, 'main')).tasks[0].panelTarget, '测试')
+  await second.ack(ref)
+  assert.equal((await second.monitor(false, 'main')).tasks.length, 0)
+})
+
+test('定期汇报落在免打扰内，同批两项到点只唤醒一次，看板自动收起不丢未读汇报', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 24, 20).getTime() })
+  const { app, transport, a, b } = multiWorkspace({
+    reportMode: 'digest',
+    digest: { time: '23:00' },
+    quietHours,
+  })
+  const batches = []
+  transport.prepareReport = async (caller, sender, n) => ({
+    id: 'daily',
+    after: 0,
+    send: () => {
+      batches.push(n)
+      return true
+    },
+  })
+  transport.inspect = async () => ({ status: 'completed', detail: '已核实' })
+  transport.reportOutcome = async () => 'spoken'
+  for (const target of [a, b]) await app.propose('main', target, { text: '交办' + target.body })
+  await app.supervise()
+  const due = new Date(2026, 11, 25, 7, 30).getTime()
+  assert.equal(app.nextReportTime(), due)
+  t.mock.timers.setTime(new Date(2026, 11, 24, 23).getTime())
+  assert.equal((await app.monitor(false, 'main')).tasks.length, 0)
+  await app.supervise()
+  assert.deepEqual(batches, [])
+  t.mock.timers.setTime(due)
+  await app.supervise()
+  await app.supervise()
+  assert.deepEqual(batches, [2])
+  assert.equal(app.nextReportTime(), Infinity)
+})
