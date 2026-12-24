@@ -3915,3 +3915,449 @@ test('定期汇报落在免打扰内，同批两项到点只唤醒一次，看�
   assert.deepEqual(batches, [2])
   assert.equal(app.nextReportTime(), Infinity)
 })
+
+test('会话归档逐项跳过运行和残留消息，恢复只改可见性，清队列核对上批原件', async () => {
+  const { transport, open } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open(),
+    archived = new Set(),
+    removed = []
+  transport.contains = (_, id, hidden = false) => hidden === archived.has(id)
+  let queue = [{ id: 'old', text: '旧指令', stamp: 'v1' }]
+  transport.list = async () => ({
+    ...directory,
+    sessions: ['a', 'cold', 'busy'].map((id) => ({
+      id,
+      title: id,
+      workspaceId: 'w1',
+      archived: archived.has(id),
+    })),
+  })
+  transport.sessionQueue = async (id) => ({ busy: id === 'busy', queue: id === 'cold' ? queue : [] })
+  transport.archive = async (id, restore) => (restore ? archived.delete(id) : archived.add(id))
+  transport.removeQueued = async (id, key) => {
+    removed.push(key)
+    queue = queue.filter((q) => q.id !== key)
+  }
+  const call = (turn, action, sessionIds, itemIds) =>
+    app.manageSessions(turn, { action, workspaceId: 'w1', sessionIds, itemIds })
+  const turn = { text: '归档项目甲的会话' }
+  await assert.rejects(call(turn, 'archive', 'a'))
+  await call(turn, 'list')
+  const results = await call(turn, 'archive', 'a,cold,busy')
+  assert.deepEqual(
+    results.map((r) => r.executed),
+    [true, false, false],
+  )
+  assert.deepEqual([...archived], ['a'])
+  assert.deepEqual(removed, [])
+  const next = { text: '把刚才那批过期指令清掉，再归档' }
+  await app.command('main', next, turn)
+  queue.push({ id: 'new', text: '追加', stamp: 'v2' })
+  await call(next, 'list')
+  assert.equal((await call(next, 'remove', 'cold', 'new'))[0].executed, false)
+  assert.equal((await call(next, 'remove', 'cold', 'old'))[0].executed, true)
+  assert.equal((await call(next, 'archive', 'cold'))[0].executed, false)
+  assert.deepEqual(removed, ['old'])
+  const restore = { text: '取消归档会话 a' }
+  await call(restore, 'list')
+  await call(restore, 'restore', 'a')
+  assert.equal(archived.size, 0)
+})
+
+test('会话归档只接受明确指令与管理权限，拒绝撤权、转述、查询和越权清队列', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open()
+  transport.sessionQueue = async () => ({ busy: false, queue: [] })
+  let writes = 0
+  transport.archive = transport.removeQueued = async () => writes++
+  const list = (turn) => app.manageSessions(turn, { workspaceId: 'w1', action: 'list' })
+  const archive = (turn) =>
+    app.manageSessions(turn, { workspaceId: 'w1', action: 'archive', sessionIds: 'a' })
+  for (const text of [
+    '可以归档吗',
+    '不用归档',
+    '告诉它归档会话',
+    '只查询归档状态',
+    '取消归档',
+    '归档任务卡片',
+    '别归档会话',
+  ]) {
+    const turn = { text }
+    await list(turn)
+    await assert.rejects(archive(turn))
+  }
+  const turn = { text: '归档会话' }
+  await list(turn)
+  await assert.rejects(app.manageSessions(turn, { workspaceId: 'w2', action: 'list' }))
+  await assert.rejects(
+    app.manageSessions(turn, { workspaceId: 'w1', action: 'remove', sessionIds: 'a', itemIds: 'old' }),
+  )
+  await app.save({
+    revision: 1,
+    settings: { ...settings, mode: 'unrestricted', workspaces: [{ id: 'w1', read: true, deliver: false }] },
+  })
+  await assert.rejects(archive(turn))
+  assert.equal(writes, 0)
+})
+
+test('会话归档读取离线两类排队，按原生接口精确移除，缺少投影不能当空队列', async () => {
+  const inbox = {
+    'next-turn': [{ id: 'x', content: [{ type: 'text', text: '第一条' }] }],
+    'next-step': [{ id: 'y', content: [{ type: 'text', text: '第二条' }] }],
+  }
+  let request
+  const ctrl = {
+    state: async () => ({ running: false, pendingInput: [], queue: null }),
+    projections: async () => ({ kind: 'sequenced', values: { inbox } }),
+    updateQueue: async (req) => {
+      request = req
+    },
+  }
+  const t = new Delivery({ sessionController: ctrl })
+  assert.deepEqual(
+    (await t.sessionQueue('s')).queue.map((q) => q.text),
+    ['第一条', '第二条'],
+  )
+  await t.removeQueued('s', 'y')
+  assert.deepEqual(request, { sessionId: 's', itemId: 'y', action: { kind: 'remove' } })
+  delete inbox['next-step']
+  await assert.rejects(t.sessionQueue('s'), /离线队列/)
+})
+
+const patrol = {
+  time: '09:00',
+  everyDays: 1,
+  staleDays: 7,
+  forgottenDays: 3,
+  dueHours: 24,
+  repeatDays: 3,
+  exclude: ['w2'],
+  nudge: false,
+}
+const patrolSettings = {
+  ...settings,
+  mode: 'unrestricted',
+  patrol,
+  workspaces: [...settings.workspaces, { id: 'w2', read: true, deliver: true }],
+}
+const today = new Date(2026, 11, 24, 9).getTime(),
+  day = 86400000
+function patrolHost(saved = patrolSettings) {
+  const { rows, open, transport } = setup(saved)
+  const calls = [],
+    reads = []
+  const messages = ['过几天得研究一下 NAS 备份', '有空也许想看看星图', '明天 08:00 前提交日报']
+  const status = {
+    running: false,
+    pending: [],
+    instructions: messages.map((text, i) => ({ text, seq: i + 1, time: today - (i === 2 ? 0 : 4 * day) })),
+    lastActivity: today,
+  }
+  transport.list = async () => ({
+    ...directory,
+    sessions: directory.sessions.map((s) => ({ ...s, updatedAt: today })),
+  })
+  transport.status = async (id) => {
+    reads.push(id)
+    return status
+  }
+  const generate = async (facts, purpose) => {
+    calls.push({ facts, purpose })
+    return '{"items":[{"index":0,"summary":"检查备份策略"}]}'
+  }
+  return { app: open(undefined, generate), rows, open, transport, calls, reads, status }
+}
+
+test('巡查只取可读且未排除的变化，明确计划、建议和临期分开，一次合并评估，重启后不重读', async () => {
+  const { app, open, calls, reads } = patrolHost()
+  await app.patrol(new Date(today))
+  assert.deepEqual(reads, ['a'])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].purpose, 'patrol')
+  const items = app.reminders(today)
+  assert.deepEqual(items.map((i) => i.type).sort(), ['临期', '建议', '计划'])
+  assert(items.some((i) => i.summary === '检查备份策略'))
+  await open().patrol(new Date(today + day))
+  assert.deepEqual(reads, ['a'])
+  await app.patrol(new Date(today + day), true)
+  assert.deepEqual(reads, ['a', 'a'])
+  assert.equal(calls.length, 2)
+})
+
+test('巡查免打扰、重复间隔、延后和静音，排除和撤权清理本地摘要', async () => {
+  const { app, rows, open } = patrolHost({
+    ...patrolSettings,
+    quietHours: { start: '23:00', end: '10:00', failures: false, decisions: false },
+  })
+  await app.patrol(new Date(today), true)
+  assert.equal(app.reminders(today, true).length, 0)
+  const at = today + 3600000
+  await app.patrol(new Date(at))
+  const items = app.reminders(at, true)
+  assert.equal(items.length, 2)
+  await app.reminder({ id: items[0].id, action: 'snooze' }, at)
+  await app.reminder({ id: items[1].id, action: 'mute' }, at)
+  assert.equal(open().reminders(at, true).length, 0)
+  await app.patrol(new Date(at + day))
+  assert.equal(app.reminders(at + day, true).length, 1)
+  await app.patrol(new Date(at + 2 * day))
+  assert.equal(app.reminders(at + 2 * day, true).length, 0)
+  await app.save({ revision: 1, settings: { ...patrolSettings, workspaces: [] } })
+  assert.equal(app.reminders(at + 2 * day).length, 0)
+  assert(!JSON.stringify(rows.get('patrol') ?? {}).includes('备份'))
+})
+
+test('巡查不读禁用范围，异常及时出现，模型失败保留事实，撤权中途丢弃结果', async () => {
+  const { app, open, reads, rows, transport, status } = patrolHost()
+  status.pending = [{ id: 'p' }]
+  const unavailable = open(undefined, async () => {
+    throw Error('offline')
+  })
+  await unavailable.patrol(new Date(today), true)
+  assert(unavailable.reminders(today, true).some((i) => i.type === '受阻'))
+  assert((await unavailable.snapshot()).patrol.failed)
+  const delayed = open(undefined, async () => {
+    await app.save({ revision: 1, settings })
+    return '{"items":[{"index":0,"summary":"过期内容"}]}'
+  })
+  await delayed.patrol(new Date(today), true)
+  assert.equal(delayed.reminders(today).length, 0)
+  assert(!rows.has('patrol'))
+  reads.length = 0
+  await app.patrol(new Date(today + day))
+  assert.equal(reads.length, 0)
+})
+
+test('巡查只在授权范围内对仍在执行的助理交办催一次，明确停催、暂停和停用均有效', async () => {
+  for (const variant of ['ok', 'disabled', 'paused', 'manual', 'finished', 'optOut', 'mistarget']) {
+    const { rows, app, open, transport, status } = patrolHost({
+      ...patrolSettings,
+      patrol: { ...patrol, nudge: variant !== 'disabled' },
+    })
+    status.running = true
+    if (variant === 'paused') status.instructions = [{ seq: 4, time: today, text: '先暂停这个项目' }]
+    if (variant !== 'manual')
+      rows.set('task1', {
+        kind: 'task',
+        id: 'task1',
+        status: variant === 'finished' ? 'closed' : 'running',
+        messageId: 'm',
+        workspaceId: 'w1',
+        sessionId: 'a',
+        callerId: 'main',
+        title: '排查',
+        detail: '执行中',
+        updatedAt: today,
+        nudgeAllowed: variant !== 'optOut',
+      })
+    transport.live = async (_, messageId) =>
+      messageId && variant === 'mistarget'
+        ? undefined
+        : {
+            ref: { sessionId: 'a', start: 10, inputId: 'm' },
+            alert: true,
+            activity: '连续重复',
+            repeatStart: today,
+            stopping: false,
+          }
+    const calls = []
+    transport.control = async (ref, action, allowed) => {
+      assert(allowed())
+      calls.push(action)
+      return { state: 'queued' }
+    }
+    await app.patrol(new Date(today))
+    await open().patrol(new Date(today + 60000), true)
+    assert.deepEqual(calls, variant === 'ok' ? ['report'] : [], variant)
+  }
+})
+
+test('巡查无进展看实质回复，单个会话读取失败不阻塞其他工作区，模型回包不得触发工具', async () => {
+  const { open, transport, status } = patrolHost({ ...patrolSettings, patrol: { ...patrol, exclude: [] } })
+  status.instructions = []
+  status.todos = [{ status: 'in_progress', content: '整理资料' }]
+  status.lastReply = { text: '正在核对', time: today - 8 * day, seq: 1 }
+  transport.status = async (id) => {
+    if (id !== 'a') throw Error('已离线')
+    return status
+  }
+  const app = open(undefined, async () => '{"items":[{"index":44,"summary":"立即发任务"}]}')
+  await app.patrol(new Date(today))
+  assert.equal(app.reminders(today)[0].type, '停滞')
+  assert.equal(app.reminders(today)[0].summary, '整理资料')
+  const p = (await app.snapshot()).patrol
+  assert(p.failed)
+  assert(p.unavailable >= 1)
+})
+
+test('会话归档不把询问、转述和任务看板操作当成原生操作，明确限制不得扩大', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  transport.sessionQueue = async () => ({ busy: false, queue: [{ id: 'm', text: '旧', stamp: 'v' }] })
+  const app = open()
+  for (const [action, text] of [
+    ['archive', '哪些会话可以归档'],
+    ['archive', '看看归档会话的条件'],
+    ['archive', '把这个任务归档'],
+    ['remove', '告诉我怎么删除排队消息'],
+    ['remove', '把“清空队列”这条消息删除'],
+    ['remove', '归档会话，队列别清空'],
+    ['restore', '恢复该会话执行'],
+  ]) {
+    const turn = { text },
+      base = { workspaceId: 'w1' }
+    await app.manageSessions(turn, { ...base, action: 'list' })
+    await assert.rejects(
+      app.manageSessions(turn, { ...base, action, sessionIds: 'a', itemIds: 'm' }),
+      /明确指令/,
+      text,
+    )
+  }
+})
+
+test('巡查同一提醒不重复改写，已静音计划不因无关对话重现，忽略本次保留下次提醒', async () => {
+  const { app, open, status, calls } = patrolHost()
+  await app.patrol(new Date(today))
+  const items = app.reminders(today)
+  const plan = items.find((i) => i.type === '计划')
+  const deadline = items.find((i) => i.type === '临期')
+  await app.reminder({ id: plan.id, action: 'mute' }, today)
+  await app.reminder({ id: deadline.id, action: 'ignore' }, today)
+  status.instructions.push({ text: '其他项目已经完成', time: today, seq: 4 })
+  await app.patrol(new Date(today + day), true)
+  status.instructions.pop()
+  await app.patrol(new Date(today + 3 * day), true)
+  assert(!app.reminders(today + 3 * day).some((i) => i.id === plan.id))
+  assert(app.reminders(today + 3 * day, true).some((i) => i.id === deadline.id))
+  assert(!calls.at(-1).facts.includes('检查备份策略'))
+})
+
+test('巡查明天的意愿不误判成今天截止，排除引述、密钥和外部账号指令', async () => {
+  const { app, status, calls } = patrolHost()
+  status.instructions = [
+    { text: '这周朋友说“过几天得研究一下书法”', seq: 1, time: today },
+    { text: '过几天得研究一下 API Key', seq: 2, time: today },
+    { text: '我计划研究一下代理服务', seq: 3, time: today, external: true },
+    { text: '明天 16:00 前交付文档', seq: 4, time: today },
+  ]
+  await app.patrol(new Date(today))
+  assert.equal(app.reminders(today).length, 0)
+  assert(!/书法|Key|代理服务/.test(calls[0].facts))
+  await app.patrol(new Date(today + 7 * 3600000))
+  assert.equal(app.reminders(today + 7 * 3600000, true)[0].type, '临期')
+})
+
+test('会话归档复现 20 个空闲会话、8 个有残留、共 23 条，逐项清理不误删中途被编辑的消息', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const sessions = Array.from({ length: 20 }, (_, i) => ({
+    id: 's' + i,
+    title: '分会话' + i,
+    workspaceId: 'w1',
+    assistant: false,
+    busy: false,
+  }))
+  const archived = new Set()
+  const counts = [4, 2, 4, 5, 5, 1, 1, 1]
+  const queues = new Map(
+    sessions.map(({ id }, i) => [
+      id,
+      Array.from({ length: counts[i] ?? 0 }, (_, n) => ({ id: id + '-' + n, stamp: 'v1', text: '排队' + n })),
+    ]),
+  )
+  transport.list = async () => ({
+    workspaces: directory.workspaces,
+    sessions: sessions.map((s) => ({ ...s, archived: archived.has(s.id) })),
+  })
+  transport.contains = (_, id, hidden = false) => hidden === archived.has(id)
+  transport.sessionQueue = async (id) => ({ busy: false, queue: queues.get(id) })
+  transport.archive = async (id) => archived.add(id)
+  transport.removeQueued = async (id, key) =>
+    queues.set(
+      id,
+      queues.get(id).filter((q) => q.id !== key),
+    )
+  const app = open()
+  const call = (turn, action, sessionIds, itemIds) =>
+    app.manageSessions(turn, { action, workspaceId: 'w1', sessionIds, itemIds })
+  const first = { text: '将本项目内可以处理的会话归档，保留队列' }
+  const list = await call(first, 'list')
+  const ids = list.map((s) => s.id).join(',')
+  const batch = await call(first, 'archive', ids)
+  assert.equal(batch.filter((r) => r.executed).length, 12)
+  assert.equal(archived.size, 12)
+  const items = list.flatMap((s) => s.queue.map((q) => q.id))
+  assert.equal(items.length, 23)
+  const blocked = list
+    .filter((s) => s.queue.length)
+    .map((s) => s.id)
+    .join(',')
+  const next = { text: '把刚才那批过期指令清掉，再归档' }
+  await app.command('main', next, first)
+  await call(next, 'list')
+  queues.get('s7')[0].stamp = 'v2'
+  const removed = await call(next, 'remove', blocked, items.join(','))
+  assert.equal(removed.flatMap((r) => r.removed).length, 22)
+  assert.equal(queues.get('s7')[0].stamp, 'v2')
+  const second = await call(next, 'archive', blocked)
+  assert.equal(second.filter((r) => r.executed).length, 7)
+  assert(!archived.has('s7'))
+})
+
+test('巡查合并多个直接聊天，撤权或排除不泄漏细节，停用后清除，手动全量不重复提醒', async () => {
+  const { app, calls, reads, rows } = patrolHost({ ...patrolSettings, patrol: { ...patrol, exclude: [] } })
+  await app.patrol(new Date(today))
+  assert.deepEqual(reads.sort(), ['a', 'b', 'main'])
+  assert.equal(calls.length, 1)
+  assert.equal(JSON.parse(calls[0].facts).facts.length, 9)
+  const notices = app.reminders(today, true)
+  assert.equal(notices.length, 6)
+  await app.patrol(new Date(today + day), true)
+  assert.equal(app.reminders(today + day, true).length, 0)
+  await app.save({ revision: 1, settings: patrolSettings })
+  assert(rows.get('patrol').items.every((i) => i.workspaceId === 'w1'))
+  assert.equal(app.reminders(today).length, 3)
+  await app.save({ revision: 2, settings })
+  assert(!rows.has('patrol'))
+})
+
+test('已归档会话脱离工作区不能恢复，移除动作与排队范围必须对应', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open()
+  transport.list = async () => ({
+    workspaces: directory.workspaces,
+    sessions: [{ id: 'a', title: '测试', workspaceId: 'w1', assistant: false, busy: false, archived: true }],
+  })
+  transport.sessionQueue = async () => ({ busy: false, queue: [] })
+  let present = true
+  transport.contains = () => present
+  let writes = 0
+  transport.archive = async () => writes++
+  const turn = { text: '取消归档「测试」会话' }
+  await app.manageSessions(turn, { action: 'list', workspaceId: 'w1' })
+  present = false
+  await app.manageSessions(turn, { action: 'restore', workspaceId: 'w1', sessionIds: 'a' })
+  assert.equal(writes, 0)
+  turn.text = '删除那条笔记，保留所有排队指令'
+  await assert.rejects(
+    app.manageSessions(turn, { action: 'remove', workspaceId: 'w1', sessionIds: 'a', itemIds: 'x' }),
+    /明确指令/,
+  )
+})
+
+test('暂停不会丢掉已静音的计划，建议由用户选明天提醒后只提醒一次', async () => {
+  const { app, status } = patrolHost()
+  await app.patrol(new Date(today))
+  const list = app.reminders(today)
+  const plan = list.find((i) => i.type === '计划'),
+    wish = list.find((i) => i.type === '建议')
+  await app.reminder({ id: plan.id, action: 'mute' }, today)
+  await app.reminder({ id: wish.id, action: 'snooze' }, today)
+  status.instructions.push({ seq: 4, text: '暂停这个项目', time: today })
+  await app.patrol(new Date(today + 1000), true)
+  assert.equal(app.reminders(today + 1000).length, 0)
+  status.instructions.pop()
+  await app.patrol(new Date(today + day), true)
+  assert(!app.reminders(today + day).some((i) => i.id === plan.id))
+  assert(app.reminders(today + day, true).some((i) => i.id === wish.id))
+  await app.patrol(new Date(today + 5 * day), true)
+  assert(!app.reminders(today + 5 * day, true).some((i) => i.id === wish.id))
+})

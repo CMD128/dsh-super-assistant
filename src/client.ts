@@ -1,3 +1,4 @@
+import { patrolDefaults } from './patrol-defaults.ts'
 import { followDefaults } from './follow-defaults.ts'
 // DSH provides the React instance and resolves browser plugins by their package name.
 import type * as React from 'react'
@@ -11,6 +12,7 @@ type Source = { id: string; path: string; writable: boolean }
 type Overview = Awaited<ReturnType<import('./assistant.ts').Assistant['overview']>>
 type Member = { workspaceId: string; sessionId?: string }
 type Settings = {
+  patrol?: typeof patrolDefaults
   briefing?: { mode: 'manual' | 'changes' | 'daily' | 'weekly'; time: string; day: number }
   groups?: { name: string; members: Member[] }[]
   reportMode?: 'active' | 'digest' | 'card' | 'board'
@@ -56,6 +58,7 @@ type PageProps = {
 }
 type Feed = Awaited<ReturnType<import('./assistant.ts').Assistant['monitor']>>
 type Snapshot = {
+  patrol?: { items: Feed['reminders']; last?: number; failed?: boolean; unavailable?: number }
   plans: Awaited<ReturnType<import('./assistant.ts').Assistant['plans']>>
   planError?: string
   briefing?: { text: string; at: number; failed: boolean }
@@ -117,7 +120,7 @@ type Snapshot = {
     brief?: string
   }[]
 }
-type Method = 'pin' | 'snapshot' | 'save' | 'submit' | 'dismiss' | 'closeReview' | 'setHidden'
+type Method = 'patrol' | 'pin' | 'snapshot' | 'save' | 'submit' | 'dismiss' | 'closeReview' | 'setHidden'
 const pkg = 'dsh-gw-assistant'
 const permissions = {
   none: ['不开放', '助理看不到这个工作区'],
@@ -161,6 +164,7 @@ const methods: (
   'control',
   'ack',
   'generateBrief',
+  'patrol',
   'monitor',
   'home',
   'snapshot',
@@ -396,7 +400,27 @@ function factory(require: (id: 'react') => typeof React) {
           ? undefined
           : value.reports.find((r) => !visible(r.taskId + '/' + r.receipt)),
       )
-      if (home || typeof value === 'string' || value.callerId !== sessionId || !report) return null
+      if (home || typeof value === 'string' || value.callerId !== sessionId) return null
+      if (!report) {
+        const item = value.reminders[0]
+        if (sessionId !== value.main || !item) return null
+        return h(
+          'div',
+          { className: 'gw-assist gw-embedded gw-receipt', role: 'status' },
+          h(
+            'div',
+            { className: 'gw-strip' },
+            h(
+              'button',
+              { type: 'button', className: 'gw-link', onClick: () => showPage({ tab: '首页' }) },
+              h('b', null, '巡查 ', value.reminders.length, ' · ', item.type),
+              '　',
+              item.title,
+              h('small', null, item.summary),
+            ),
+          ),
+        )
+      }
       return h(
         'div',
         { className: 'gw-assist gw-embedded gw-receipt', role: 'status' },
@@ -649,6 +673,25 @@ function factory(require: (id: 'react') => typeof React) {
     }
     function Page(host: PageProps) {
       const { embedded = false, initial, renderFactorySlot, monitor } = host
+      const [scanning, setScanning] = useState(false)
+      async function fullScan() {
+        if (scanning) return
+        setScanning(true)
+        setError('')
+        try {
+          const result = await remote.patrol({ action: 'scan' })
+          if (!result.ok) throw Error(result.error.message)
+          setData((current) =>
+            current?.revision === result.value.revision
+              ? { ...current!, patrol: result.value.patrol }
+              : current,
+          )
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e))
+        } finally {
+          setScanning(false)
+        }
+      }
       const [generating, setGenerating] = useState(false)
       async function generateBrief() {
         if (generating) return
@@ -774,6 +817,7 @@ function factory(require: (id: 'react') => typeof React) {
             {
               snapshot: '',
               pin: '',
+              patrol: '',
               save: '设置已保存',
               submit: '操作已确认，请核对结果',
               dismiss: '已丢弃草稿',
@@ -917,6 +961,89 @@ function factory(require: (id: 'react') => typeof React) {
       const chatting = tab === '首页' && !!homeId && homeId === chatId
       const button = (text: string, action: () => void, cls = '', graphic?: React.ReactNode) =>
         h('button', { type: 'button', className: cls, onClick: action, disabled: pending }, graphic, text)
+
+      function reminders(snap: Snapshot) {
+        const state = snap.patrol
+        if (!state) return null
+        return h(
+          'section',
+          { className: 'gw-patrol' },
+          h(
+            'div',
+            { className: 'gw-row' },
+            h('h3', null, '巡查提醒 ', h('small', null, state.items.length)),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'gw-link',
+                disabled: scanning || pending,
+                onClick: fullScan,
+                title: '重新检查所有未排除的可读会话，调用默认模型',
+              },
+              scanning ? '巡查中…' : '全量巡查',
+            ),
+          ),
+          state.failed && h('small', { role: 'alert' }, '模型未能完成评估，保留原始提示。'),
+          !!state.unavailable && h('small', { role: 'alert' }, state.unavailable + ' 个会话暂时无法核对。'),
+          !state.items.length &&
+            h('p', null, state.last ? '暂时没有需要跟进的事项' : '按设置自动巡查，也可以手动检查。'),
+          ...state.items.map((item) =>
+            h(
+              'article',
+              { key: item.id },
+              h(
+                'div',
+                { className: 'gw-row' },
+                h(
+                  'small',
+                  null,
+                  item.type,
+                  ' · ',
+                  snap.workspaces.find((w) => w.id === item.workspaceId)?.name,
+                  ' / ',
+                  item.title,
+                ),
+                button('查看会话', () => inspect(item.sessionId), 'gw-link'),
+              ),
+              h('p', null, item.summary),
+              h(
+                'div',
+                { className: 'gw-row' },
+                h(
+                  'small',
+                  null,
+                  item.type === '临期' ? '截止 ' : '',
+                  new Date(item.at).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' }),
+                ),
+                h(
+                  'div',
+                  { className: 'gw-actions' },
+                  ...(
+                    [
+                      ['snooze', '明天提醒'],
+                      ['ignore', '忽略本次'],
+                      ['mute', '不再提醒'],
+                    ] as const
+                  ).map(([action, label]) =>
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'gw-link',
+                        key: action,
+                        disabled: pending,
+                        onClick: () => void run('patrol', { action, id: item.id }),
+                      },
+                      label,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        )
+      }
 
       function automation(snap: Snapshot, preview = false) {
         const list = snap.plans
@@ -1133,6 +1260,7 @@ function factory(require: (id: 'react') => typeof React) {
                 null,
                 brief.text ? '上次生成失败，保留了此前的简报。' : '上次生成失败，请检查默认模型。',
               ),
+            reminders(snap),
             automation(snap, true),
             pendingCount > 0 && section('待你处理', attention, true),
             active.length > 0 && section('进行中', active),
@@ -1619,6 +1747,7 @@ function factory(require: (id: 'react') => typeof React) {
         const groups = value.groups ?? []
         const limits = value.followUp ?? followDefaults
         const digest = value.digest ?? { time: '09:00' }
+        const patrol = value.patrol
         const quiet = value.quietHours
         const frequency = value.briefing ?? { mode: 'manual' as const, day: 1, time: '09:00' }
         const project = value.projects
@@ -2114,6 +2243,114 @@ function factory(require: (id: 'react') => typeof React) {
                             '原始回执始终保留。开启后将每项可读任务的标题和结果摘要交给默认模型，额外消耗额度。',
                           ),
                         ),
+              ),
+              h(
+                'div',
+                { className: 'gw-block gw-project-fields' },
+                h('h3', null, '主动巡查'),
+                h(
+                  'label',
+                  null,
+                  h('input', {
+                    type: 'checkbox',
+                    checked: !!patrol,
+                    onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                      change({ patrol: e.target.checked ? patrolDefaults : undefined }),
+                  }),
+                  '启用主动巡查',
+                ),
+                h(
+                  'p',
+                  null,
+                  '检查允许阅读的工作区，包括日常聊天。将候选事项的短摘录交给 DSH 默认模型合并判断，使用模型额度。关闭会移除巡查记录。',
+                ),
+                patrol &&
+                  h(
+                    Fragment,
+                    null,
+                    h(
+                      'div',
+                      { className: 'gw-patrol-grid' },
+                      h(
+                        'label',
+                        null,
+                        '巡查汇总时间',
+                        h('input', {
+                          type: 'time',
+                          value: patrol.time,
+                          onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                            change({ patrol: { ...patrol, time: e.target.value } }),
+                        }),
+                      ),
+                      ...(
+                        [
+                          ['everyDays', '汇总间隔（天）'],
+                          ['staleDays', '停滞天数'],
+                          ['forgottenDays', '计划搁置天数'],
+                          ['dueHours', '临期提前小时数'],
+                          ['repeatDays', '重复提醒间隔（天）'],
+                        ] as const
+                      ).map(([key, label]) =>
+                        h(
+                          'label',
+                          { key },
+                          label,
+                          h('input', {
+                            type: 'number',
+                            min: 1,
+                            max: key === 'dueHours' ? 720 : 365,
+                            value: patrol[key] || '',
+                            onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                              change({ patrol: { ...patrol, [key]: Number(e.target.value) } }),
+                          }),
+                        ),
+                      ),
+                    ),
+                    h(
+                      'p',
+                      null,
+                      '按主机时间汇总。临期、异常和受阻会优先提醒，沿用免打扰设置。模糊意愿仅列为建议，不会创建任务。',
+                    ),
+                    h(
+                      'label',
+                      null,
+                      h('input', {
+                        type: 'checkbox',
+                        checked: patrol.nudge,
+                        onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                          change({ patrol: { ...patrol, nudge: e.target.checked } }),
+                      }),
+                      '重复操作时自动催一次汇报',
+                    ),
+                    h('p', null, '仅无限制模式中仍在运行的助理交办，需管理权限。不会自动恢复或重发任务。'),
+                    h(
+                      'details',
+                      null,
+                      h('summary', null, '排除工作区 · ' + patrol.exclude.length),
+                      ...snap.workspaces
+                        .filter((w) => value.workspaces.some((g) => g.id === w.id && g.read))
+                        .map((w) =>
+                          h(
+                            'label',
+                            { key: w.id },
+                            h('input', {
+                              type: 'checkbox',
+                              checked: patrol.exclude.includes(w.id),
+                              onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+                                change({
+                                  patrol: {
+                                    ...patrol,
+                                    exclude: e.target.checked
+                                      ? [...patrol.exclude, w.id]
+                                      : patrol.exclude.filter((id) => id !== w.id),
+                                  },
+                                }),
+                            }),
+                            '排除 ' + w.name,
+                          ),
+                        ),
+                    ),
+                  ),
               ),
               h(
                 'div',
@@ -3050,7 +3287,11 @@ function factory(require: (id: 'react') => typeof React) {
             ? '同步失败'
             : '…'
           : [waiting && waiting + ' 待处理', running && running + ' 进行中'].filter(Boolean).join(' · ') ||
-            (value.reports.length ? value.reports.length + ' 未读' : '空闲')
+            (value.reports.length
+              ? value.reports.length + ' 未读'
+              : value.reminders.length
+                ? value.reminders.length + ' 提醒'
+                : '空闲')
       const useDrawer = !desktop || sessionId !== current
       const label = from ? '返回' + (from.monitorSession ? '监视' : from.tab) : '任务 · ' + count
       const compactLabel = waiting && running ? '待办 ' + waiting + ' · 在办 ' + running : count
@@ -3178,6 +3419,14 @@ function factory(require: (id: 'react') => typeof React) {
         return h(
           Fragment,
           null,
+          !!value.reminders.length &&
+            h(
+              'section',
+              null,
+              h('h3', null, '巡查提醒'),
+              ...value.reminders.map((item) => h('p', { key: item.id }, item.type, ' · ', item.summary)),
+              link('管理提醒', () => showPage({ tab: '首页' })),
+            ),
           (value.drafts > 0 || attention.length > 0) &&
             h(
               'section',

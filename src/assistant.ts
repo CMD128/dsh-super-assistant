@@ -1,3 +1,19 @@
+import {
+  patrolSettings,
+  patrolRecord,
+  scheduled,
+  selected,
+  eligible,
+  quiet,
+  urgent,
+  day,
+  onHold,
+  extract,
+  evaluate,
+  type PatrolRecord,
+  type Item,
+} from './patrol.ts'
+import { sessionIntent, sessionRequest, type SessionChecks } from './lifecycle.ts'
 import { followDefaults } from './follow-defaults.ts'
 import {
   readBudget,
@@ -83,6 +99,7 @@ const settingsSchema = z.object({
   main: z.string(),
   followUp: followLimits.optional(),
   briefing: cadence.optional(),
+  patrol: patrolSettings.optional(),
   groups: z.array(z.object({ name: id.max(60), members: z.array(pinSchema) })).optional(),
   reportMode: reportMode.optional(),
   quietHours: quietHours.optional(),
@@ -127,6 +144,7 @@ const deliveryProposal = z.object({
 })
 export const recordSchema = z.discriminatedUnion('kind', [
   briefingRecord,
+  patrolRecord,
   z.object({
     kind: z.literal('deliveryDraft'),
     draft: deliveryProposal.extend({
@@ -161,6 +179,8 @@ export const recordSchema = z.discriminatedUnion('kind', [
     sessionId: z.string(),
     messageId: z.string(),
     goal: goalTracking.optional(),
+    nudgeAllowed: z.boolean().optional(),
+    nudge: z.enum(['attempted', 'queued']).optional(),
     waitingSince: z.number().optional(),
     follow: followState.optional(),
     title: id,
@@ -216,6 +236,9 @@ type Transport = Partial<Pick<Delivery, 'scheduler'>> &
     | 'prepareReport'
     | 'reportOutcome'
     | 'inspect'
+    | 'archive'
+    | 'sessionQueue'
+    | 'removeQueued'
     | 'idleForReview'
     | 'contains'
     | 'status'
@@ -284,6 +307,8 @@ type DeliverySlot = {
   blockedBy?: string
 }
 export type OwnerTurn = {
+  sessions?: SessionChecks
+  previousSessions?: SessionChecks
   goals?: Map<string, GoalRead>
   images?: ImageRef[]
   targets?: Target[]
@@ -571,6 +596,7 @@ export class Assistant {
       }
       if (!keepSchedules) await this.pauseRemoved(settings.workspaces)
       await this.store.put('config', { kind: 'config', settings, revision: expected + 1, pins })
+      await this.prunePatrol()
       // Re-granting access must not replay results queued under a revoked grant.
       for (const [, task] of this.store.entries()) {
         if (task.kind !== 'task') continue
@@ -929,6 +955,7 @@ export class Assistant {
   }
 
   async command(callerId: string, turn: OwnerTurn, previous?: OwnerTurn, signal?: AbortSignal) {
+    if (previous?.sessions) turn.previousSessions = previous.sessions
     const text = turn.text.trim()
     const stop =
       /^(?:请|帮我|请帮我)?(?:暂停|停|停下|停止|中断|打断)(?:当前任务|这项任务|本轮|执行|一下)?(?:吧)?[。！!]?$/u.test(
@@ -2606,6 +2633,8 @@ export class Assistant {
                 ? '附件任务'
                 : draft.title,
           previousTaskId,
+          nudgeAllowed:
+            !draft.noFollow && !noFollow.test(body) && draft.budget?.automatic !== 0 && mode !== 'board',
           follow: draft.noFollow ? undefined : startFollow(body, this.config().settings, draft.budget),
           brief: draft.brief?.trim().slice(0, 120),
           reportMode: mode,
@@ -2748,14 +2777,149 @@ export class Assistant {
     return due
   }
 
+  async manageSessions(turn: OwnerTurn, input: unknown) {
+    const { action, workspaceId, sessionIds, itemIds } = sessionRequest.parse(input)
+    const { revision, settings } = this.config()
+    const grant = settings.workspaces.find((w) => w.id === workspaceId)
+    if (!grant?.read) throw Error('需要允许阅读该工作区')
+    if (action !== 'list') {
+      if (
+        turn.consumed ||
+        !grant.deliver ||
+        settings.mode !== 'unrestricted' ||
+        !sessionIntent(turn.text, action)
+      )
+        throw Error('仅无限制模式允许按用户明确指令管理获准工作区的会话')
+      if (!sessionIds || (action === 'remove' && !itemIds)) throw Error('请明确指定会话和待移除消息的完整 ID')
+      for (const id of sessionIds) {
+        const seen = turn.sessions?.get(id)
+        if (seen?.revision !== revision || seen.workspaceId !== workspaceId)
+          throw Error('先在本轮 list 核对会话')
+      }
+    }
+    const check = () => {
+      if (this.saving || revision !== this.config().revision) throw Error('权限已变化，请重新查询')
+    }
+    const list = (await this.transport.list(true)).sessions.filter(
+      (s) => s.workspaceId === workspaceId && !s.assistant && s.id !== settings.main,
+    )
+    check()
+    const targets = action === 'list' ? list.map((s) => s.id) : sessionIds!
+    const results = []
+    const remaining = new Set(itemIds)
+    if (
+      action === 'remove' &&
+      itemIds!.some((key) => !targets.some((id) => turn.sessions!.get(id)?.items.has(key)))
+    )
+      throw Error('只可清理本轮核对过的排队消息')
+    for (const id of targets) {
+      const session = list.find((s) => s.id === id)
+      const removed: string[] = []
+      const lock = this.dispatchScope(workspaceId, id).lock
+      let locked = false
+      try {
+        if (!session) throw Error('会话已不可用')
+        if (action === 'list') turn.sessions?.delete(id)
+        const archived = !!session.archived
+        if (action !== 'list') {
+          if (this.dispatching.has(lock)) throw Error('有交办或会话操作正在进行')
+          this.dispatching.add(lock)
+          locked = true
+        }
+        const pending = () =>
+          [...this.store.entries()].some(
+            ([, t]) => t.kind === 'task' && t.sessionId === id && this.tracking(t),
+          )
+        const inspect = async () => {
+          check()
+          const state = await this.transport.sessionQueue(id)
+          check()
+          if (!this.transport.contains(workspaceId, id, archived))
+            throw Error('会话已移出工作区或归档状态已变化')
+          if (action !== 'list') {
+            if (archived !== turn.sessions!.get(id)!.archived) throw Error('会话归档状态已变化，请重新核对')
+            if (state.busy || session.busy || pending()) throw Error('正在运行、等待输入或仍有任务跟踪')
+          }
+          return state
+        }
+        let state = await inspect()
+        if (action === 'list') {
+          turn.sessions ??= new Map()
+          turn.sessions.set(id, {
+            workspaceId,
+            revision,
+            archived,
+            items: new Map(state.queue.map((q) => [q.id, q.stamp])),
+          })
+          results.push({
+            id,
+            title: session.title,
+            archived,
+            busy: state.busy || session.busy,
+            tracking: pending(),
+            queue: state.queue.map(({ id, text }) => ({ id, text })),
+          })
+          continue
+        }
+        if (action === 'remove') {
+          const seen = turn.sessions!.get(id)!
+          const prior = turn.previousSessions?.get(id)
+          const recent = /刚才|上次|之前|上一批|那批/.test(turn.text)
+          for (const key of itemIds!) {
+            if (!seen.items.has(key)) continue
+            remaining.delete(key)
+            const stamp = seen.items.get(key)
+            if (
+              recent &&
+              (prior?.revision !== revision ||
+                prior.workspaceId !== workspaceId ||
+                prior.items.get(key) !== stamp)
+            )
+              throw Error('该消息不在上一轮核对的原队列中')
+            if (!state.queue.some((q) => q.id === key && q.stamp === stamp))
+              throw Error('队列项已变化，请重新核对')
+            check()
+            await this.transport.removeQueued(id, key)
+            removed.push(key)
+            state = await inspect()
+          }
+          if (!removed.length) throw Error('没有匹配的指定排队消息')
+        } else {
+          if (archived !== (action === 'restore')) throw Error('已处于目标状态')
+          if (state.queue.length) throw Error('仍有 ' + state.queue.length + ' 条排队消息，未清理')
+          check()
+          await this.transport.archive(id, action === 'restore')
+        }
+        results.push({ id, executed: true, removed, queued: state.queue.length })
+      } catch (error) {
+        results.push({
+          id,
+          executed: false,
+          removed,
+          reason: error instanceof Error ? error.message : String(error),
+        })
+      } finally {
+        if (locked) this.dispatching.delete(lock)
+      }
+    }
+    check()
+    if (action === 'remove' && remaining.size) results.push({ executed: false, unmatched: [...remaining] })
+    return results
+  }
+
+  private tracking(row: Task) {
+    return (
+      (!finished(row.status) && !row.ended) ||
+      row.chatPending ||
+      row.wake ||
+      (row.status !== 'closed' && row.aiPending && row.receipt)
+    )
+  }
   watching(sessionId?: string) {
     for (const [, row] of this.store.entries()) {
       if (
         row.kind === 'task' &&
-        ((!finished(row.status) && !row.ended) ||
-          row.chatPending ||
-          row.wake ||
-          (row.status !== 'closed' && row.aiPending && row.receipt)) &&
+        this.tracking(row) &&
         (!sessionId ||
           sessionId === row.sessionId ||
           (sessionId === row.callerId && (row.wake || row.chatPending))) &&
@@ -3194,6 +3358,7 @@ export class Assistant {
       focus,
       tasks,
       messages,
+      reminders: callerId === settings.main ? this.reminders(Date.now(), true) : [],
       reports: results.filter((r) => r.unread && !r.inReport && r.reportStatus !== 'spoken'),
       drafts: this.pendingDrafts().size,
     }
@@ -3219,6 +3384,262 @@ export class Assistant {
   }
   private building = false
   private attempted = ''
+  private patrolRecord() {
+    const row = this.store.get('patrol')
+    if (row && row.kind !== 'patrol') throw Error('巡查记录类型不匹配')
+    return row
+  }
+  private async prunePatrol() {
+    const row = this.patrolRecord()
+    if (!row) return
+    const { settings } = this.config()
+    if (!settings.patrol) {
+      await this.store.delete('patrol')
+      return
+    }
+    const keep = (r: { workspaceId: string; sessionId: string }) =>
+      selected(settings, r.workspaceId) && this.transport.contains(r.workspaceId, r.sessionId)
+    if (!row.scans.every(keep))
+      await this.store.put('patrol', { ...row, scans: row.scans.filter(keep), items: row.items.filter(keep) })
+  }
+  reminders(now = Date.now(), notify = false) {
+    const { settings } = this.config()
+    const p = settings.patrol
+    if (!p) return []
+    return (this.patrolRecord()?.items ?? [])
+      .filter((item) => {
+        if (
+          !selected(settings, item.workspaceId) ||
+          !this.transport.contains(item.workspaceId, item.sessionId) ||
+          !eligible(item, p, now)
+        )
+          return false
+        if (!notify) return true
+        return (
+          item.notified !== undefined &&
+          now >= item.notified &&
+          now - item.notified < day &&
+          !quiet(item, settings, now)
+        )
+      })
+      .sort((a, b) => Number(urgent(b)) - Number(urgent(a)) || a.at - b.at)
+  }
+  async reminder(input: unknown, now = Date.now()) {
+    const req = z.object({ id, action: z.enum(['snooze', 'ignore', 'mute']) }).parse(input)
+    const row = this.patrolRecord()
+    if (!row || !this.reminders(now).some((i) => i.id === req.id)) throw Error('提醒已变化或不可见')
+    const interval = this.config().settings.patrol!.repeatDays
+    const patch =
+      req.action === 'mute'
+        ? { muted: true }
+        : {
+            until: now + (req.action === 'snooze' ? 1 : interval) * day,
+            notified: undefined,
+            requested: req.action === 'snooze',
+          }
+    await this.store.put('patrol', {
+      ...row,
+      items: row.items.map((i) => (i.id === req.id ? { ...i, ...patch } : i)),
+    })
+  }
+
+  private async patrolNudge(
+    sessionId: string,
+    status: Awaited<ReturnType<Delivery['status']>>,
+    now: number,
+    revision: number,
+  ) {
+    const { settings } = this.config()
+    if (
+      !settings.patrol?.nudge ||
+      settings.mode !== 'unrestricted' ||
+      onHold(status) ||
+      status.pending.length ||
+      quietUntil({ status: 'pending' }, settings.quietHours, now)
+    )
+      return
+    const valid = (row: Task) =>
+      row.sessionId === sessionId &&
+      row.status === 'running' &&
+      !row.ended &&
+      !row.goal &&
+      row.nudgeAllowed &&
+      !row.nudge &&
+      !row.follow?.stopped &&
+      (!row.follow?.deadline || now < row.follow.deadline) &&
+      this.canFollow(row) &&
+      selected(settings, row.workspaceId)
+    const task = [...this.store.entries()]
+      .map(([, row]) => row)
+      .find((row): row is Task => row.kind === 'task' && !!valid(row))
+    if (!task) return
+    const current = () => !this.saving && this.config().revision === revision && this.canFollow(task)
+    const live = await this.transport.live(sessionId, task.messageId)
+    if (
+      !current() ||
+      !live?.alert ||
+      live.stopping ||
+      !live.ref ||
+      this.guards.get(task.id)?.muted === live.repeatStart
+    )
+      return
+    // Reserve before steering. A restart or a lost acknowledgement must never send a second nudge.
+    let reserved = false
+    await this.changeTask(task.id, (row) => {
+      if (!current() || row.messageId !== task.messageId || !valid(row)) return row
+      reserved = true
+      return { ...row, nudge: 'attempted' }
+    })
+    if (!reserved) return
+    try {
+      await this.transport.control(
+        live.ref,
+        'report',
+        () => {
+          const row = this.store.get(task.id)
+          return (
+            current() &&
+            row?.kind === 'task' &&
+            row.status === 'running' &&
+            !row.ended &&
+            row.messageId === task.messageId
+          )
+        },
+        task.callerId,
+      )
+    } catch (error) {
+      console.warn('本轮未能确认催汇报，不重复投递', task.id, error)
+      return
+    }
+    await this.changeTask(task.id, (row) => ({ ...row, nudge: 'queued' }))
+  }
+
+  private patrolling = false
+  async patrol(date = new Date(), full = false) {
+    const { settings, revision } = this.config()
+    const p = settings.patrol
+    if (!p || this.saving || this.patrolling) {
+      if (full) throw Error(!p ? '请先在设置中开启主动巡查' : '正在巡查或保存设置，请稍后再试')
+      return
+    }
+    this.patrolling = true
+    try {
+      const now = date.getTime()
+      const prior = this.patrolRecord()
+      const regular = scheduled(p, date, prior?.last)
+      const current = () => !this.saving && this.config().revision === revision
+      const { sessions } = await this.transport.list()
+      const next: PatrolRecord = {
+        kind: 'patrol',
+        scans: [],
+        items: [],
+        last: regular ? now : prior?.last,
+        failed: prior?.failed ?? false,
+        unavailable: 0,
+      }
+      const batch: Item[] = []
+      const activeRows = () =>
+        current() && next.scans.every((s) => this.transport.contains(s.workspaceId, s.sessionId))
+      for (const s of sessions) {
+        if (!current()) return
+        if (!selected(settings, s.workspaceId) || !this.transport.contains(s.workspaceId, s.id)) continue
+        const matches = (x: { sessionId: string; workspaceId: string }) =>
+          x.sessionId === s.id && x.workspaceId === s.workspaceId
+        const prev = prior?.scans.find(matches)
+        const old = prior?.items.filter(matches) ?? []
+        const version = JSON.stringify([s.updatedAt, s.busy])
+        const changed =
+          full ||
+          !prev ||
+          prev.version !== version ||
+          (!prev.unavailable && s.busy) ||
+          (regular && (s.updatedAt === undefined || !!prev.unavailable))
+        if (prev?.unavailable && !changed) {
+          next.unavailable++
+          next.scans.push(prev)
+          next.items.push(...old)
+          continue
+        }
+        let items = old.map((item) => ({ ...item }))
+        let dirty = !!prev?.dirty || changed
+        if (changed) {
+          try {
+            const status = await this.transport.status(s.id)
+            if (!current()) return
+            const live = status.running ? await this.transport.live?.(s.id) : undefined
+            items = extract(s, status, old, now, live?.alert ? live.activity : undefined)
+            if (
+              live?.alert &&
+              current() &&
+              !items.some((i) => i.type === '异常' && (i.muted || (i.until ?? 0) > now))
+            )
+              await this.patrolNudge(s.id, status, now, revision)
+          } catch {
+            if (!prev) console.warn('首次巡查无法核对会话', s.id)
+            next.unavailable++
+            next.scans.push({
+              workspaceId: s.workspaceId,
+              sessionId: s.id,
+              version,
+              dirty: true,
+              unavailable: true,
+            })
+            next.items.push(...items)
+            continue
+          }
+        }
+        if (!this.transport.contains(s.workspaceId, s.id)) continue
+        const freshIssue = items.some(
+          (i) => urgent(i) && eligible(i, p, now) && !old.some((o) => o.id === i.id),
+        )
+        if (full || (dirty && (regular || freshIssue))) {
+          batch.push(...items.filter((i) => !i.paused && !i.muted && (i.until ?? 0) <= now))
+          dirty = false
+        }
+        for (const item of items) {
+          if (!eligible(item, p, now)) continue
+          if (
+            (item.type === '建议' && !item.requested) ||
+            (!urgent(item) && !regular && !full && !item.until && !item.deferred)
+          )
+            continue
+          if (item.notified !== undefined && now - item.notified < p.repeatDays * day) continue
+          const resume = quiet(item, settings, now)
+          if (resume) {
+            item.deferred = resume
+            continue
+          }
+          delete item.requested
+          delete item.deferred
+          item.notified = now
+          delete item.until
+        }
+        next.items.push(...items)
+        next.scans.push({ sessionId: s.id, workspaceId: s.workspaceId, version, dirty })
+      }
+      if (!activeRows()) return
+      if (batch.length) {
+        try {
+          await evaluate(batch, this.generate, now)
+          next.failed = false
+        } catch {
+          next.failed = true
+        }
+      }
+      if (!activeRows()) return
+      // Inline actions are allowed during a slow model call. Never undo an owner's decision.
+      const latest = this.patrolRecord()
+      for (const item of next.items) {
+        const saved = latest?.items.find((i) => i.id === item.id)
+        if (saved && (saved.muted || (saved.until ?? 0) > now)) Object.assign(item, saved)
+      }
+      const normalized = patrolRecord.parse(next)
+      if (JSON.stringify(normalized) !== JSON.stringify(latest)) await this.store.put('patrol', normalized)
+    } finally {
+      this.patrolling = false
+    }
+  }
+
   async updateBrief(now?: Date) {
     const { settings, revision } = this.config()
     if (now && (!settings.briefing || !due(settings.briefing, now))) return
@@ -3311,6 +3732,14 @@ export class Assistant {
       ...directory,
       plans: revision === planRevision ? plans : [],
       planError,
+      patrol: settings.patrol
+        ? {
+            items: this.reminders(),
+            last: this.patrolRecord()?.last,
+            failed: this.patrolRecord()?.failed,
+            unavailable: this.patrolRecord()?.unavailable,
+          }
+        : undefined,
       briefing: cached ? { text: cached.text, at: cached.at, failed: cached.failed } : undefined,
       pins: this.config().pins ?? [],
       personalDefaults,

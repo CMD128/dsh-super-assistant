@@ -114,6 +114,13 @@ export const css = `
 .gw-assist .gw-source label { display:flex; align-items:center; gap:8px; font-size:13px; cursor:pointer; min-height:38px }
 .gw-assist input:where(:not(.gw-compose *))[type=checkbox] { appearance:auto; accent-color:var(--gw-accent); width:16px; height:16px; margin:0 }
 .gw-assist .gw-project-config label { display:flex; gap:8px; align-items:center; min-height:38px }
+.gw-assist .gw-patrol-grid {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,165px),1fr));gap:10px 14px}
+.gw-assist .gw-patrol .gw-row {flex-wrap:wrap;gap:6px 12px}
+.gw-assist .gw-patrol article {overflow-wrap:anywhere}
+.gw-assist .gw-patrol small {color:var(--gw-muted)}
+.gw-assist .gw-patrol article p {color:inherit;margin:6px 0}
+.gw-assist .gw-patrol .gw-actions {gap:10px;flex-wrap:wrap}
+.gw-assist .gw-project-fields details label {display:flex;gap:8px;margin:8px 0}
 .gw-assist .gw-project-fields { display:grid; gap:8px; padding-top:8px }
 .gw-assist .gw-project-fields label:has(:not([type=checkbox]):is(input,select)) { display:grid; gap:4px }
 .gw-assist .gw-project-fields :is(input:not([type=checkbox]),select) { width:100% }

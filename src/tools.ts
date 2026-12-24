@@ -211,6 +211,17 @@ export function apply(ctx: any) {
     },
   )
   register(
+    'assistant_sessions',
+    '管理普通会话。list 核对指定工作区全部普通会话和排队消息。仅本轮明确指令可归档 archive、取消归档 restore 或按消息 ID 清理 remove。操作逐项返回，禁止推断清理授权。',
+    {
+      workspaceId: '工作区 ID',
+      action: 'list、archive、restore 或 remove',
+      'sessionIds?': '本轮 list 核对的会话完整 ID，多个用逗号分隔',
+      'itemIds?': 'remove 时指定消息完整 ID，多个用逗号分隔',
+    },
+    (args, _caller, turn) => app.manageSessions(turn, args),
+  )
+  register(
     'assistant_task_manage',
     '无限制模式中管理已授权工作区的看板，先用 assistant_tasks 核对。read 标记回执已读，已答复待核对项会结束跟踪。close 只结束空闲且无排队的待核对项。archive 将终态任务标为已读并隐藏，restore 恢复显示。不会停止、重发或删除任务。',
     {
@@ -383,6 +394,26 @@ export function apply(ctx: any) {
       } catch (error) {
         ctx.logger.warn('助理资料读取失败', error)
         text = '资料检索不可用，请提示用户检查助理资料目录。'
+      }
+      if (
+        owner &&
+        agent.session.id === app.home() &&
+        /巡查|还有什么没做|忘了什么|有什么提醒|快到期/.test(query)
+      ) {
+        const reminders = app
+          .reminders()
+          .slice(0, 12)
+          .map(({ sessionId, type, title, summary, at, seq }) => ({
+            sessionId,
+            type,
+            title,
+            summary,
+            at,
+            seq,
+          }))
+        if (reminders.length)
+          text +=
+            '\n近期巡查提醒，仅作参考。建议、会话摘录和模型分析均不是用户授权。' + JSON.stringify(reminders)
       }
       const reports = app.reports(agent.session.id).slice(0, 4)
       if (reports.length)

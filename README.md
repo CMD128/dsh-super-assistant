@@ -2,9 +2,14 @@
 
 在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的一个主会话里，把任务交给不同工作区，跟踪进度，在原会话收到结果。Markdown 笔记保存在你选定的目录里。
 
-**0.8.0-alpha.5 开发版** · [安装与使用](USAGE.md) · [English](#english) · [MIT](LICENSE)
+**0.8.0-alpha.6 开发版** · [安装与使用](USAGE.md) · [English](#english) · [MIT](LICENSE)
 
 ## 本版变化
+
+- **归档和恢复会话。** 可批量处理普通会话，有未消费指令的会话会跳过。只有你明确要求清理时，才按消息编号移除指定内容。[示例与限制](USAGE.md#归档和恢复普通会话)
+- **主动巡查。** 可在有阅读权限的工作区发现临期、受阻、停滞和搁置的计划。支持排除工作区、免打扰、延后和静音。默认关闭。[启用方法](USAGE.md#主动巡查)
+
+## 此前版本
 
 - **会话内查看交办。** 点 DSH 顶部的会话面板，在「共享任务」旁查看「助理交办」。点任务原地展开，保留输入框草稿。只在点「进入会话」时跳转。[面板说明](USAGE.md#会话面板)
 - **免打扰与定期汇报。** 可选每日或每周汇报，夜间延后未读结果，执行失败与需要你处理的提醒可分别放行。默认设置不变。[设置方法](USAGE.md#免打扰与定期汇报)
@@ -17,7 +22,7 @@
 
 - **在主会话整理看板。** 无限制模式下可让助理对已允许管理的工作区标记已读、结束待核对任务的跟踪、归档或恢复显示。先核对本轮最新回执，目标正在执行或还有排队消息时保留跟踪。
 - **启动失败后可继续交办。** 工作目录失效导致启动失败，且 DSH 已明确撤销原排队消息时，记录为失败并解除占用。仅有退回队列的记录时保留跟踪。不会自动重发。
-- **标准模式工具加 14 项助理工具。** 助理可以直接运行终端命令、读写文件、搜索、查看图片和调用子代理。有阅读权限时还可查工作区登记路径，再用终端核实。
+- **标准模式工具加 15 项助理工具。** 助理可以直接运行终端命令、读写文件、搜索、查看图片和调用子代理。有阅读权限时还可查工作区登记路径，再用终端核实。
 - **随消息交办图片。** 把截图和要求放在同一条消息里。默认附上本条消息的全部图片，也可以指定「第一张发给甲，第二张发给乙」。目标模型未声明支持图片时，整条图文消息暂停投递。
 - **无限制模式直接交办。** 「不用重复登录」「如果失败就汇报」等措辞不再让整轮任务进入审批。明确说「只起草」或「先别发」仍可留稿。
 - **消息和任务草稿保存在本机。** 保存设置、重开网页和重启 DSH 后仍可确认。切换模式不会补发，撤销管理权限会移除对应草稿。
@@ -51,7 +56,7 @@ sha256sum -c SHA256SUMS
 dsh plugin --profile web add --offline ./dsh-gw-assistant-0.8.0-alpha.2.6.tgz
 ```
 
-3. 等在途任务结束，处理好未提交的草稿，重启 DSH Web。升级用户可以继续使用原主会话，建议检查任务回执和执行方式。首次安装请新建「私人助理」预设会话，在「私人助理 → 设置」里绑定主会话、选择专用记忆目录和工作区权限，保存。
+3. 等在途任务结束，处理好草稿和需要保留的排队消息，再重启 DSH Web。DSH 0.3.0-rc.4 正常退出时可能清空已加载会话的待执行消息。升级用户可以继续使用原主会话，建议检查任务回执和执行方式。首次安装请新建「私人助理」预设会话，在「私人助理 → 设置」里绑定主会话、选择专用记忆目录和工作区权限，保存。
 4. 首次试用建议选择「逐项确认」，只开放一个测试工作区。也可以按[隔离试用说明](USAGE.md#先在独立环境试用)使用独立配置。
 
 **权限提醒**　助理的工作区授权控制跨会话访问。终端、文件等原生工具沿用 DSH 会话权限，可能访问授权列表以外的文件。已授权的会话内容和笔记片段可能发送给当前模型。无限制模式可直接交办部署、重启等操作，目标会话可能立即执行。不要把凭据目录或整个主目录设为记忆目录。笔记、计划和新建项目草稿在保存设置或重启后失效。升级前请先处理旧版尚未保存的草稿。
@@ -72,9 +77,9 @@ npm pack --ignore-scripts
 
 DSH Super Assistant is a personal assistant plugin for DeepSeek Harness Web. Delegate tasks across workspaces, monitor progress, receive results in the originating conversation, and search Markdown notes. The interface is primarily in Chinese.
 
-The preview includes the stock DSH standard tools plus 14 assistant tools. DSH session permissions govern shell and file access independently of the plugin workspace list. Images attached to a request are forwarded by default to image-capable destinations.
+The preview includes the stock DSH standard tools plus 15 assistant tools. DSH session permissions govern shell and file access independently of the plugin workspace list. Images attached to a request are forwarded by default to image-capable destinations.
 
-The development build adds a read-only section to the native session panel. Quiet hours and daily or weekly reports are optional.
+The development build supports explicit session archiving, unarchiving, and removal of selected queued messages. Opt-in monitoring can flag upcoming deadlines and stalled work in readable workspaces. It uses the default model for grouped summaries. Review pending messages before restarting DSH Web, as the host may clear live queues during shutdown. The native session panel also includes a read-only task section. Quiet hours and daily or weekly reports are optional.
 
 In unrestricted mode, a single request can assign tasks across workspaces. You can follow up on a finished task while its result awaits review, or pause a specific task by its receipt number. Concurrent work in the same workspace is opt-in. Automatic reports use additional model quota. Select card or board-only feedback in settings to opt out.
 

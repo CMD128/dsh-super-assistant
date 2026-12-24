@@ -395,6 +395,7 @@ try {
       'assistant_session_read',
       'assistant_session_search',
       'assistant_session_status',
+      'assistant_sessions',
       'assistant_task_manage',
       'assistant_tasks',
     ],
@@ -1313,6 +1314,7 @@ try {
       return page
     },
   })
+  await (await import('./lifecycle.mjs')).lifecycle({workspace,create,rpc,ask,model,snapshot,until,requests,page})
   if (process.env.TEST_TARBALL) {
     await stop()
     execFileSync(process.execPath, [bin, 'plugin', '--profile', 'web', 'remove', label], run)

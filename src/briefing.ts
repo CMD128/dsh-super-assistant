@@ -16,7 +16,7 @@ export const briefingRecord = z.object({
 })
 type Cadence = z.infer<typeof cadence>
 export type Briefing = z.infer<typeof briefingRecord>
-export type Generate = (facts: string, purpose?: 'result') => Promise<string>
+export type Generate = (facts: string, purpose?: 'result' | 'patrol') => Promise<string>
 
 export function due(schedule: Cadence, now: Date) {
   if (schedule.mode === 'manual') return false

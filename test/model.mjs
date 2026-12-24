@@ -66,7 +66,7 @@ export async function model() {
     const usage = { input_tokens: 10, output_tokens: 10 }
     const stalled = last.includes('</goal_round>') && last.includes('等待校样补齐')
     if (stalled && ++model.stalledRounds >= 4) await model.stallHold
-    const text = stalled ? '暂无进展，缺少输入。' :
+    const text = JSON.stringify(data.system??'').includes('评估私人助理巡查候选')?'{"items":[{"index":0,"summary":"请核对 NAS 备份安排"}]}':stalled ? '暂无进展，缺少输入。' :
       !trigger && last.includes('只补充上一条交办')
         ? '依据：7 项测试通过'
         : !trigger && last.includes('核实校样并给出验证依据')

@@ -1,3 +1,4 @@
+import { fingerprint } from './briefing.ts'
 import type { GoalService, GoalView } from '@deepseek-ai/dsh-goal'
 import type { GoalRequest, GoalTracking } from './goals.ts'
 import { stat } from 'node:fs/promises'
@@ -241,11 +242,11 @@ export class Delivery {
     return service
   }
 
-  contains(workspaceId: string, sessionId: string): boolean {
+  contains(workspaceId: string, sessionId: string, archived = false): boolean {
     const registry = this.ctx.workspaceRegistry
     return (
       !!registry.get(workspaceId)?.sessionIds.includes(sessionId) &&
-      !registry.archivedSessionIds.includes(sessionId)
+      registry.archivedSessionIds.includes(sessionId) === archived
     )
   }
 
@@ -281,7 +282,7 @@ export class Delivery {
     return session.sessionId
   }
 
-  async list() {
+  async list(includeArchived = false) {
     const registry = this.ctx.workspaceRegistry
     const { items }: { items: Summary[] } = await this.ctx.sessionController.list(
       {},
@@ -297,11 +298,12 @@ export class Delivery {
       workspaces: workspaces.map(({ id, title }) => ({ id, name: title })),
       sessions: items.flatMap(({ sessionId: id, updatedAt, origin, running, projections }) => {
         const workspaceId = owners.get(id)
-        if (!workspaceId || archived.has(id) || origin === 'subagent') return []
+        if (!workspaceId || (!includeArchived && archived.has(id)) || origin === 'subagent') return []
         return [
           {
             id,
             workspaceId,
+            ...(includeArchived ? { archived: archived.has(id) } : {}),
             ...(updatedAt ? { updatedAt } : {}),
             title: projections?.values.title ?? '未命名会话',
             busy: running,
@@ -723,6 +725,7 @@ export class Delivery {
       seq: number
       time: number
       clipped: boolean
+      external?: true
     }[] = []
     let lastTool, lastActivity, lastBoundary
     let call: { turn: number; step: number; callId: string } | undefined
@@ -768,7 +771,14 @@ export class Delivery {
       const text = parts.join('\n')
       const start = term ? Math.max(0, text.toLowerCase().indexOf(term) - 150) : 0
       if (text)
-        messages.push({ role, seq, time, text: text.slice(start, start + 1600), clipped: text.length > 1600 })
+        messages.push({
+          role,
+          seq,
+          time,
+          ...(role === 'user' && data.source.principal ? { external: true as const } : {}),
+          text: text.slice(start, start + 1600),
+          clipped: text.length > 1600,
+        })
     }
     return {
       messages,
@@ -782,6 +792,47 @@ export class Delivery {
   async history(sessionId: string, beforeSeq?: number, term?: string) {
     const state = await this.ctx.sessionController.state({ sessionId }, new AbortController().signal)
     return this.page(sessionId, state.cursor, beforeSeq, term)
+  }
+
+  async sessionQueue(sessionId: string) {
+    const ctrl = this.ctx.sessionController,
+      signal = new AbortController().signal
+    const state = await ctrl.state({ sessionId }, signal)
+    const view = await ctrl.projections({ sessionId }, signal)
+    if (view?.kind !== 'sequenced') throw Error('会话状态无法核实')
+    const inbox = view.values.inbox
+    if (
+      state.queue === null &&
+      (!Array.isArray(inbox?.['next-turn']) || !Array.isArray(inbox?.['next-step']))
+    )
+      throw Error('无法核实离线队列')
+    const items: { id: string; content: { type: string; text?: string }[] }[] = state.queue ?? [
+      ...inbox['next-turn'],
+      ...inbox['next-step'],
+    ]
+    return {
+      busy: !!(state.running || state.pendingInput.length || view.values.goal?.goal?.phase === 'active'),
+      queue: items.map((item) => ({
+        id: item.id,
+        stamp: fingerprint(JSON.stringify(item.content)),
+        text: item.content
+          .filter((c) => c.type === 'text')
+          .map((c) => c.text)
+          .join(' ')
+          .slice(0, 120),
+      })),
+    }
+  }
+  async archive(sessionId: string, restore: boolean) {
+    const registry = this.ctx.workspaceRegistry
+    if (restore) await registry.unarchiveSession(sessionId)
+    else await registry.archiveSession(sessionId)
+  }
+  async removeQueued(sessionId: string, itemId: string) {
+    await this.ctx.sessionController.updateQueue(
+      { sessionId, itemId, action: { kind: 'remove' } },
+      new AbortController().signal,
+    )
   }
 
   async idleForReview(sessionId: string) {
