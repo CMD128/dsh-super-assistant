@@ -4361,3 +4361,104 @@ test('暂停不会丢掉已静音的计划，建议由用户选明天提醒后�
   await app.patrol(new Date(today + 5 * day), true)
   assert(!app.reminders(today + 5 * day, true).some((i) => i.id === wish.id))
 })
+
+test('巡查按原话日期和中文时刻判断临期，提前窗口未到不打扰', async () => {
+  const { app, status } = patrolHost()
+  status.instructions = [{ text: '明天下午三点半前提交日报', seq: 1, time: today }]
+  await app.patrol(new Date(today))
+  const start = new Date(2026, 11, 24, 15, 30).getTime()
+  assert.equal(app.reminders(start - 1).length, 0)
+  await app.patrol(new Date(start))
+  const [item] = app.reminders(start, true)
+  assert.equal(item?.at, new Date(2026, 11, 25, 15, 30).getTime())
+})
+
+test('巡查使用发言当日的周次和年份，跳过互相冲突或无效的时间', async () => {
+  for (const [text, expected] of [
+    ['明天下午3点半前提交', new Date(2026, 11, 25, 15, 30)],
+    ['后天中午十二点十五分前完成', new Date(2026, 11, 26, 12, 15)],
+    ['明早八点前开会', new Date(2026, 11, 25, 8)],
+    ['今晚九点前提交', new Date(2026, 11, 24, 21)],
+    ['周一八点前交付', new Date(2026, 11, 28, 8)],
+    ['周四 11:00 前提交', new Date(2026, 11, 24, 11)],
+    ['今晚九点和十点开会'],
+    ['周五下午两点交付', new Date(2026, 11, 25, 14)],
+    ['下周一 09:30 开会', new Date(2026, 11, 28, 9, 30)],
+    ['下星期天前提交', new Date(2027, 0, 3, 23, 59)],
+    ['1月2日提交', new Date(2027, 0, 2, 23, 59)],
+    ['2027-01-02 08:05 前交付', new Date(2027, 0, 2, 8, 5)],
+    ['明天提交1/3的稿子', new Date(2026, 11, 25, 23, 59)],
+    ['明天 13:60 前提交'],
+    ['明天早上8点75分提交'],
+    ['2027年2月29日交付'],
+    ['明天或后天开会'],
+    ['今天 13:00 或 14:00 开会'],
+    ['每周一提交'],
+    ['上周一开会'],
+    ['明天不需要提交'],
+    ['昨天提交了 1/3 的报告'],
+  ]) {
+    const { app, status, rows } = patrolHost()
+    status.instructions = [{ text, seq: 1, time: today }]
+    await app.patrol(new Date(today + 3600000))
+    const items = rows.get('patrol').items
+    assert.deepEqual(items.map((i) => [i.type, i.at]), expected ? [['临期', expected.getTime()]] : [], text)
+  }
+})
+
+test('巡查纠正旧版日期时保留延后和静音，不能被模型等待期间的操作覆盖', async () => {
+  const { app, open, rows, status } = patrolHost()
+  status.instructions = [1, 2, 3].map((seq) => ({ text: '明天 08:00 前提交文档' + seq, seq, time: today }))
+  await app.patrol(new Date(today))
+  const before = rows.get('patrol')
+  const [a, b, c] = before.items
+  for (const i of before.items) i.at = today - day
+  await app.reminder({ id: a.id, action: 'mute' }, today)
+  await app.reminder({ id: b.id, action: 'snooze' }, today)
+  const waiting = open(undefined, async () => {
+    await app.reminder({ id: c.id, action: 'ignore' }, today)
+    return '{"items":[]}'
+  })
+  await waiting.patrol(new Date(today), true)
+  const after = rows.get('patrol').items
+  assert.deepEqual(after.map((i) => i.at), Array(3).fill(new Date(2026, 11, 25, 8).getTime()))
+  assert(after[0].muted)
+  assert.equal(after[1].until, today + day)
+  assert.equal(after[2].until, today + 3 * day)
+})
+
+test('旧版已静音的计划改识别为临期，保留同一条用户原话的处理状态', async () => {
+  const { app, rows, status, calls } = patrolHost()
+  const time = today - 4 * day
+  const text = '记得周五下午两点提交作业'
+  status.instructions = [{ text, seq: 9, time }]
+  rows.set('patrol', {
+    kind: 'patrol', failed: false, unavailable: 0, scans: [],
+    items: [{
+      id: 'old-plan', workspaceId: 'w1', sessionId: 'a', title: '测试',
+      source: text, summary: text, type: '计划', at: time, seq: 9, muted: true,
+    }],
+  })
+  await app.patrol(new Date(today), true)
+  assert.deepEqual(app.reminders(today), [])
+  assert.equal(calls.length, 0)
+  const [item] = rows.get('patrol').items
+  assert.equal(item.type, '临期')
+  assert.equal(item.id, 'old-plan')
+  assert(item.muted)
+})
+
+test('巡查仅有日期时标明估算，按主机时区传给模型，回执与原话分开', async () => {
+  const { app, status, calls } = patrolHost()
+  const text = '今天提交备份计划'
+  status.instructions = [{ text, seq: 9, time: today }]
+  await app.patrol(new Date(today))
+  const { facts, timeZone } = JSON.parse(calls[0].facts)
+  assert.equal(timeZone, Intl.DateTimeFormat().resolvedOptions().timeZone)
+  assert.equal(facts[0].dayOnly, true)
+  const [item] = app.reminders(today)
+  assert.equal(item.at, new Date(2026, 11, 24, 23, 59).getTime())
+  assert.equal(item.source, text)
+  assert.notEqual(item.summary, text)
+  assert.equal(item.dayOnly, true)
+})

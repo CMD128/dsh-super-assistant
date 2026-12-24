@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { clockParts, zone } from './schedule.ts'
 import { fingerprint, type Generate } from './briefing.ts'
 import { quietUntil, quietHours } from './reporting.ts'
 import type { Delivery } from './delivery.ts'
@@ -23,6 +24,7 @@ const candidate = z.object({
   title: z.string(),
   type: z.enum(['临期', '计划', '建议', '停滞', '受阻', '异常']),
   at: z.number(),
+  dayOnly: z.boolean().optional(),
   summary: z.string(),
   source: z.string(),
   seq: z.number().optional(),
@@ -89,24 +91,51 @@ export function urgent(item: Item) {
   return item.type === '异常' || item.type === '受阻' || item.type === '临期'
 }
 
-// Resolve explicit dates against the author's clock. Never use an LLM-generated timestamp.
+// Resolve a single deadline against the original message in the DSH host's time zone.
 function deadline(text: string, at: number) {
   const date = new Date(at)
-  const calendar = /(?:([12]\d{3})[-年/])?(\d{1,2})[月/-](\d{1,2})(?:日|号)?(?!\d)/.exec(text)
-  const relative = /今天|明天|后天/.exec(text)
-  if (calendar) {
-    const [, year, month, d] = calendar
-    date.setFullYear(year ? Number(year) : date.getFullYear(), Number(month) - 1, Number(d))
+  const input = text.replace(/([今明后])([早晚])/g, (_, d, period) =>
+    d + '天' + (period === '早' ? '早上' : '晚上'),
+  )
+  const dates = [...input.matchAll(
+    /(?<!\d)(?:([12]\d{3})[-年/])?(\d{1,2})(月|[-/])(\d{1,2})(?:日|号)?(?!\d)|([今明后]天)|(?<![每上])([这本下]?)(?:周|星期)([一二三四五六日天])/g,
+  )].filter((match) => {
+    // A quantity such as “提交 1/3 的稿子” is not a second date.
+    const [raw, year, , sep] = match
+    return year || sep !== '/' || !/^\s*的/.test(input.slice(match.index + raw.length))
+  })
+  if (dates.length !== 1) return
+  const [, year, month, , d, relative, week, weekday] = dates[0]
+  if (relative) date.setDate(date.getDate() + ['今天', '明天', '后天'].indexOf(relative))
+  else if (weekday) {
+    const delta = '一二三四五六日'.indexOf(weekday.replace('天', '日')) - (date.getDay() + 6) % 7
+    date.setDate(date.getDate() + delta + (week === '下' || (!week && delta < 0) ? 7 : 0))
+  } else {
+    const nextYear =
+      Number(month) < date.getMonth() + 1 ||
+      (Number(month) === date.getMonth() + 1 && Number(d) < date.getDate())
+    date.setFullYear(year ? Number(year) : date.getFullYear() + Number(nextYear), Number(month) - 1, Number(d))
     if (date.getMonth() !== Number(month) - 1 || date.getDate() !== Number(d)) return
-  } else if (relative) date.setDate(date.getDate() + ['今天', '明天', '后天'].indexOf(relative[0]))
-  else return
-  const clock = /(下午|晚上|上午)?\s*(\d{1,2})(?:[:：](\d\d)|点)/.exec(text)
-  const hour = clock ? Number(clock[2]) + (/下午|晚上/.test(clock[1]) && Number(clock[2]) < 12 ? 12 : 0) : 23
-  const minute = clock ? Number(clock[3] ?? 0) : 59
-  if (hour > 23 || minute > 59) return
-  date.setHours(hour, minute, 0, 0)
-  return date.getTime()
+  }
+  // Keep the weekday digit out of the hour in e.g. 周一八点.
+  const clocks = [...input.replace(dates[0][0], ' ').matchAll(
+    /(早上|上午|中午|下午|晚上|凌晨)?\s*(\d+|[一二两三四五六七八九十]+)(?:[:：](\d+)|点(半|\d+|[一二三四五六七八九十]+分)?)/g,
+  )]
+  if (clocks.length > 1) return
+  const clock = clocks[0]
+  if (!clock) {
+    date.setHours(23, 59, 0, 0)
+    return { at: date.getTime(), dayOnly: true }
+  }
+  const [, period, h, mins, part] = clock
+  if (mins && mins.length !== 2) return
+  const time = clockParts(period, h, mins ?? part?.replace(/分$/, ''))
+  if (!time) return
+  date.setHours(time.hour, time.minute, 0, 0)
+  if (date.getHours() !== time.hour || date.getMinutes() !== time.minute) return
+  return { at: date.getTime(), dayOnly: false }
 }
+
 const privateText =
   /密码|密钥|令牌|验证码|身份证|银行卡|凭据|password|secret|api.?key|token|credential|cookie|private key|sk-[\w-]+|\d{11,}/i
 const paused = /暂停|暂缓|停止跟进|先不做|不用再?催|不要再?催|别催|不再跟进|先搁置|暂时搁置/
@@ -118,20 +147,32 @@ export function extract(session: Session, status: Status, old: Item[], now: numb
   const { id: sessionId, workspaceId } = session
   const title = privateText.test(session.title) ? '会话' : session.title.slice(0, 70)
   const result: Item[] = []
-  const add = (type: Item['type'], summary: string, at: number, key: string, seq?: number) => {
+  const add = (
+    type: Item['type'],
+    summary: string,
+    at: number,
+    key: string,
+    seq?: number,
+    dayOnly?: boolean,
+  ) => {
     const id = fingerprint(JSON.stringify([workspaceId, sessionId, type, key]))
-    const previous = old.find((x) => x.id === id)
+    const source = summary.slice(0, 130)
+    // A better date parser can turn a previously muted plan into a deadline.
+    // Each user instruction produces at most one item within this session.
+    const previous = old.find((x) => (seq === undefined ? x.id === id : x.seq === seq && x.source === source))
+    const corrected = previous && (previous.type !== type || (type === '临期' && previous.at !== at))
     result.push({
-      id,
+      ...previous,
+      id: previous?.id ?? id,
       workspaceId,
       sessionId,
       type,
-      summary: summary.slice(0, 130),
-      at,
       seq,
-      ...previous,
+      dayOnly,
+      summary: previous && !corrected ? previous.summary : source,
+      at: previous && !corrected ? previous.at : at,
       title,
-      source: summary.slice(0, 130),
+      source,
     })
   }
   if (onHold(status)) return old.filter((i) => i.seq !== undefined).map((item) => ({ ...item, paused: true }))
@@ -176,7 +217,7 @@ export function extract(session: Session, status: Status, old: Item[], now: numb
       msg.external ||
       msg.clipped ||
       privateText.test(text) ||
-      /[？?]|[「“"]|取消计划|不用提醒|不再提醒|例如|比如|假设|如果|提醒过|不要提醒|不打算|已经|转述|^>/.test(
+      /[？?]|[「“"]|取消计划|(?:不用|不需要|不要|取消|不再|无需|别)(?:再)?(?:提交|交付|完成|开会|提醒|安排)|例如|比如|假设|如果|提醒过|不打算|已经|转述|^>/.test(
         text,
       )
     )
@@ -189,7 +230,7 @@ export function extract(session: Session, status: Status, old: Item[], now: numb
       )
     if (vague) add('建议', text, time, 'user-' + seq, seq)
     else if (due !== undefined && /截止|之前|前|到期|提交|交付|提醒|完成|开会|会议|记得/.test(text))
-      add('临期', text, due, 'user-' + seq, seq)
+      add('临期', text, due.at, 'user-' + seq, seq, due.dayOnly)
     else if (plan) add('计划', text, time, 'user-' + seq, seq)
   }
   // A reminder must survive unrelated turns after its source leaves the short history window.
@@ -205,14 +246,15 @@ const evaluation = z.object({
 export async function evaluate(items: Item[], generate: Generate | undefined, now: number) {
   if (!items.length) return
   if (!generate) throw Error('未配置巡查模型')
-  const facts = items.map(({ type, source, title, at }, index) => ({
+  const facts = items.map(({ type, source, title, at, dayOnly }, index) => ({
     index,
     type,
     summary: source,
     title,
     at,
+    dayOnly,
   }))
-  const response = await generate(JSON.stringify({ now, facts }), 'patrol')
+  const response = await generate(JSON.stringify({ now, timeZone: zone(), facts }), 'patrol')
   const result = evaluation.parse(JSON.parse(response.trim().replace(/^```(?:json)?\s*|\s*```$/gi, '')))
   const seen = new Set<number>()
   for (const { index, summary } of result.items) {

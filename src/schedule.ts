@@ -36,6 +36,21 @@ function clockNumber(raw: string) {
   return String(lo === undefined ? digit(hi) : (hi ? digit(hi) : 1) * 10 + (lo ? digit(lo) : 0))
 }
 
+// Scheduled actions validate the entire expression. Patrol only reads a clock from prose.
+export function clockParts(period: string | undefined, h: string, minutes?: string) {
+  const number = (raw: string) => {
+    if (/^\d{1,2}$/.test(raw)) return Number(raw)
+    if (/^(?:[一二三四五]?十[一二三四五六七八九]?|[一二两三四五六七八九])$/.test(raw)) return Number(clockNumber(raw))
+    return -1
+  }
+  let hour = number(h)
+  const minute = minutes === '半' ? 30 : number(minutes ?? '0')
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || (period && hour > 12)) return
+  if (hour < 12 && ['下午', '晚上', '中午'].includes(period ?? '')) hour += 12
+  if (hour === 12 && period === '凌晨') hour = 0
+  return { hour, minute }
+}
+
 export function timingOf(when: string): ScheduleTiming {
   const value = when
     .replace(/\s/g, '')
@@ -63,11 +78,9 @@ export function timingOf(when: string): ScheduleTiming {
     )
   if (!match) throw Error('时间不明确，请给出如「每天早上8点」「每周一 09:30」「10分钟后」或五字段 Cron')
   const [, rule, period, h, m, half, minutes] = match
-  let hour = Number(h)
-  const minute = Number(m ?? minutes ?? (half ? 30 : 0))
-  if (hour > 23 || minute > 59 || (period && hour > 12)) throw Error('时间无效')
-  if (hour < 12 && ['下午', '晚上', '中午'].includes(period)) hour += 12
-  if (hour === 12 && period === '凌晨') hour = 0
+  const clock = clockParts(period, h, m ?? minutes ?? half)
+  if (!clock) throw Error('时间无效')
+  const { hour, minute } = clock
   const time = String(hour).padStart(2, '0') + ':' + String(minute).padStart(2, '0') + ':00'
   if (rule === '每天' || rule === '每日') return { kind: 'daily', daily: { time, time_zone } }
   if (rule.includes('工作日') || rule.startsWith('每周')) {

@@ -117,6 +117,9 @@ export const css = `
 .gw-assist .gw-patrol-grid {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,165px),1fr));gap:10px 14px}
 .gw-assist .gw-patrol .gw-row {flex-wrap:wrap;gap:6px 12px}
 .gw-assist .gw-patrol article {overflow-wrap:anywhere}
+.gw-assist .gw-patrol details {margin:6px 0 10px;font-size:13px}
+.gw-assist .gw-patrol summary {color:var(--gw-accent);width:fit-content}
+.gw-assist .gw-patrol details p {white-space:pre-wrap}
 .gw-assist .gw-patrol small {color:var(--gw-muted)}
 .gw-assist .gw-patrol article p {color:inherit;margin:6px 0}
 .gw-assist .gw-patrol .gw-actions {gap:10px;flex-wrap:wrap}

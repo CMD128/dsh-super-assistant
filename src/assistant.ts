@@ -3631,7 +3631,12 @@ export class Assistant {
       const latest = this.patrolRecord()
       for (const item of next.items) {
         const saved = latest?.items.find((i) => i.id === item.id)
-        if (saved && (saved.muted || (saved.until ?? 0) > now)) Object.assign(item, saved)
+        if (saved && (saved.muted || (saved.until ?? 0) > now)) {
+          item.muted = saved.muted
+          item.until = saved.until
+          item.notified = saved.notified
+          item.requested = saved.requested
+        }
       }
       const normalized = patrolRecord.parse(next)
       if (JSON.stringify(normalized) !== JSON.stringify(latest)) await this.store.put('patrol', normalized)
@@ -3734,6 +3739,7 @@ export class Assistant {
       planError,
       patrol: settings.patrol
         ? {
+            timeZone: zone(),
             items: this.reminders(),
             last: this.patrolRecord()?.last,
             failed: this.patrolRecord()?.failed,

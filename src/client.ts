@@ -58,7 +58,7 @@ type PageProps = {
 }
 type Feed = Awaited<ReturnType<import('./assistant.ts').Assistant['monitor']>>
 type Snapshot = {
-  patrol?: { items: Feed['reminders']; last?: number; failed?: boolean; unavailable?: number }
+  patrol?: { timeZone: string; items: Feed['reminders']; last?: number; failed?: boolean; unavailable?: number }
   plans: Awaited<ReturnType<import('./assistant.ts').Assistant['plans']>>
   planError?: string
   briefing?: { text: string; at: number; failed: boolean }
@@ -1007,14 +1007,27 @@ function factory(require: (id: 'react') => typeof React) {
                 button('查看会话', () => inspect(item.sessionId), 'gw-link'),
               ),
               h('p', null, item.summary),
+              item.seq !== undefined &&
+                h(
+                  'details',
+                  null,
+                  h('summary', null, '查看依据'),
+                  h('small', null, '用户原话摘录 · 记录序号 ', item.seq),
+                  h('p', null, item.source),
+                  item.dayOnly && h('small', null, '未识别到具体时刻，按主机时区当天结束前估算。'),
+                ),
               h(
                 'div',
                 { className: 'gw-row' },
                 h(
                   'small',
                   null,
-                  item.type === '临期' ? '截止 ' : '',
-                  new Date(item.at).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' }),
+                  item.type === '临期' ? (item.dayOnly ? '预计日期 ' : '截止 ') : '',
+                  new Date(item.at).toLocaleString('zh-CN', {
+                    dateStyle: 'short',
+                    timeStyle: item.dayOnly ? undefined : 'short',
+                    timeZone: state.timeZone,
+                  }),
                 ),
                 h(
                   'div',
