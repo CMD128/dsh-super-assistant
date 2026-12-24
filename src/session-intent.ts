@@ -13,12 +13,13 @@ export function sessionCapabilityQuery(text: string) {
 }
 
 export function sessionPreview(text: string) {
-  const s = sessionInstruction(text)
+  const s = sessionInstruction(text).replace(/(哪些(?:可以|能)(?:取消归档|归档))[?？]$/, '$1')
   if (!/^(?:请)?(?:预览|先列(?:出|一下).*拟)/.test(s) || !s.includes('会话')) return
   if (/不|别|已归档|未归档|恢复|还原|清理|清空|删除|移除|转述|告诉|任务|卡片|[?？]|假设|如果/.test(s)) return
   const verbs = s.match(/取消归档|解除归档|反归档|归档/g)
-  if (verbs?.length !== 1) return
-  return verbs[0] === '归档' ? 'archive' : 'restore'
+  if (!verbs) return
+  if (verbs.every((v) => v === '归档')) return 'archive'
+  if (verbs.every((v) => v !== '归档')) return 'restore'
 }
 
 export function confirmsSessionPlan(text: string) {

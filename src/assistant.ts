@@ -2914,7 +2914,16 @@ export class Assistant {
           check()
           if (preview) {
             ready.push(id)
-            results.push({ id, title: session.title, action: preview, ready: true, executed: false })
+            results.push({
+              id,
+              title: session.title,
+              action,
+              plannedAction: preview,
+              archived,
+              ready: true,
+              executed: false,
+              notice: restore ? '当前已归档，可恢复，尚未恢复' : '当前可归档，尚未归档',
+            })
             continue
           }
           await this.transport.archive(id, restore)
@@ -2925,7 +2934,7 @@ export class Assistant {
           id,
           executed: false,
           removed,
-          ...(preview ? { ready: false, title: session?.title } : {}),
+          ...(preview ? { action, plannedAction: preview, ready: false, title: session?.title } : {}),
           reason: error instanceof Error ? error.message : String(error),
         })
       } finally {
@@ -2936,7 +2945,7 @@ export class Assistant {
     if (preview) {
       if (turn.sessionPlan) {
         turn.consumed = true
-        throw Error('本轮有多份预览，请重新指定唯一一批会话')
+        throw Error('本轮有多份预览，清单已失效。停止调用工具，告知用户需另发预览要求，将所选会话合并为一次预览。')
       }
       if (ready.length) turn.sessionPlan = { action: preview, workspaceId, revision, sessionIds: ready }
     }

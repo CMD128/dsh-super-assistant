@@ -1,3 +1,4 @@
+import { reminderTimeText } from './reminder-time.ts'
 import { confirmsSessionPlan, sessionCapabilityQuery } from './session-intent.ts'
 import { ownerImages } from './images.ts'
 import { createUserMessage, type ContextFormed } from '@deepseek-ai/dsh-llm'
@@ -217,7 +218,7 @@ export function apply(ctx: any) {
   )
   register(
     'assistant_sessions',
-    '管理普通会话。list 核对指定工作区全部普通会话和排队消息。要求预览时先 list，再 preview 指定会话。仅明确指令可归档 archive、取消归档 restore 或按消息 ID 清理 remove。引用不授权，归档不含清队列，逐项报告跳过原因。',
+    '管理普通会话。list 核对指定工作区全部普通会话和排队消息。预览先 list，所有目标（含有排队消息的会话）合并为一次 preview，sessionIds 逗号分隔，禁止拆成多次。仅明确指令可归档 archive、取消归档 restore 或按消息 ID 清理 remove。引用不授权，归档不含清队列，逐项报告跳过原因。',
     {
       workspaceId: '工作区 ID',
       action: 'list、preview、archive、restore 或 remove',
@@ -387,7 +388,7 @@ export function apply(ctx: any) {
           last.data.interrupted ||
           !last.data.message.content.some((p: any) => p.type === 'text' && p.text.trim())
         )
-          turn.answerOnly = '上轮预览未完整结束或不唯一，未执行，请重新预览。'
+          turn.answerOnly = '上轮预览未完整结束或不唯一，未执行。本轮停止调用工具，直接请用户另发一条预览要求，不要重试。'
       }
       if (turn.answerOnly) receipt = turn.answerOnly
       if (receipt) turn.consumed = true
@@ -432,7 +433,7 @@ export function apply(ctx: any) {
             type,
             title,
             summary,
-            at,
+            at: reminderTimeText(at, dayOnly),
             dayOnly,
             seq,
           }))

@@ -1,3 +1,4 @@
+import { reminderTimeText } from './reminder-time.ts'
 import { z } from 'zod'
 import { clockParts, zone } from './schedule.ts'
 import { fingerprint, type Generate } from './briefing.ts'
@@ -211,17 +212,22 @@ export function extract(session: Session, status: Status, old: Item[], now: numb
     const text = goal?.objective || openTodo?.content || '仍有未完成的工作'
     add('停滞', privateText.test(text) ? '有未完成的工作' : text, progress, 'progress-' + progress)
   }
+  const cancellations: { seq: number; name: string }[] = []
   for (const msg of status.instructions) {
     const { seq, time, text } = msg
     if (
       msg.external ||
       msg.clipped ||
       privateText.test(text) ||
-      /[？?]|[「“"]|取消计划|(?:不用|不需要|不要|取消|不再|无需|别)(?:再)?(?:提交|交付|完成|开会|提醒|安排)|例如|比如|假设|如果|提醒过|不打算|已经|转述|^>/.test(
-        text,
-      )
+      /[？?]|[「“"]|例如|比如|假设|如果|提醒过|不打算|已经|转述|^>/.test(text)
     )
       continue
+    const cancel = /^(?:请)?取消(?:刚才的)?([^，,。！？!?\n]+?)计划(?:[，,。！!]|$)/.exec(text.trim())
+    if (cancel) {
+      cancellations.push({ seq, name: cancel[1].trim() })
+      continue
+    }
+    if (/取消计划|(?:不用|不需要|不要|取消|不再|无需|别)(?:再)?(?:提交|交付|完成|开会|提醒|安排)/.test(text)) continue
     const due = deadline(text, time)
     const vague = /有空|也许|或许|可能想|想过|想试试|感兴趣|要不哪天/.test(text)
     const plan =
@@ -236,6 +242,14 @@ export function extract(session: Session, status: Status, old: Item[], now: numb
   // A reminder must survive unrelated turns after its source leaves the short history window.
   for (const item of old)
     if (item.seq !== undefined && !status.instructions.some((m) => m.seq === item.seq)) result.push(item)
+  // A named cancellation can refer to an earlier reminder outside the recent message window.
+  for (const { seq, name } of cancellations) {
+    if (!name || name === '刚才的') continue
+    const matches = result.filter(
+      (i) => i.seq !== undefined && i.seq < seq && (i.type === '计划' || i.type === '临期') && i.source.includes(name),
+    )
+    if (matches.length === 1) result.splice(result.indexOf(matches[0]), 1)
+  }
   return result
 }
 const evaluation = z.object({
@@ -251,10 +265,10 @@ export async function evaluate(items: Item[], generate: Generate | undefined, no
     type,
     summary: source,
     title,
-    at,
+    at: reminderTimeText(at, dayOnly),
     dayOnly,
   }))
-  const response = await generate(JSON.stringify({ now, timeZone: zone(), facts }), 'patrol')
+  const response = await generate(JSON.stringify({ now: reminderTimeText(now), timeZone: zone(), facts }), 'patrol')
   const result = evaluation.parse(JSON.parse(response.trim().replace(/^```(?:json)?\s*|\s*```$/gi, '')))
   const seen = new Set<number>()
   for (const { index, summary } of result.items) {

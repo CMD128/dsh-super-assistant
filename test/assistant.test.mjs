@@ -4593,10 +4593,10 @@ test('会话预览恢复后复核忙碌、排队状态，逐项跳过且保留�
   const { app, call, sessions, changes, queue } = sessionHost()
   for (const s of sessions) s.archived = true
   queue.length = 0
-  const first = { text: '预览取消归档会话' }
+  const first = { text: '预览取消归档会话，看看哪些可以取消归档？' }
   await call(first, 'list')
   const rows = await call(first, 'preview', 'a,b,c')
-  assert.ok(rows.every((r) => r.ready && r.action === 'restore'))
+  assert.ok(rows.every((r) => r.ready && r.archived && r.action === 'preview' && r.plannedAction === 'restore'))
   const next = { text: '就这些' }
   await app.command('main', next, first)
   await call(next, 'list')
@@ -4614,10 +4614,88 @@ test('会话预览有多批时，即使后一批全部跳过也不能追认第�
   const first = { text: '预览归档会话' }
   await call(first, 'list')
   await call(first, 'preview', 'a')
-  await assert.rejects(call(first, 'preview', 'c'), /多份预览/)
+  await assert.rejects(call(first, 'preview', 'c'), /多份预览.*停止.*一次/)
   const next = { text: '按刚才说的办' }
   await app.command('main', next, first)
   await call(next, 'list')
   await assert.rejects(call(next, 'archive', 'a'), /明确指令/)
   assert.deepEqual(changes, [])
+})
+
+test('口语预览重复同一动作，追认只归档预览中可用的会话', async () => {
+  const { app, call, changes } = sessionHost()
+  const first = { text: '先列出拟归档的会话，范围仅限「暮云」工作区的「过期校样」和「待办清单」，给我看看哪些能归档。' }
+  await call(first, 'list')
+  const rows = await call(first, 'preview', 'c,a')
+  assert.deepEqual(rows.map((r) => r.ready), [false, true])
+  assert.equal(rows[1].action, 'preview')
+  assert.equal(rows[1].plannedAction, 'archive')
+  assert.equal(rows[1].archived, false)
+  assert.equal(rows[1].executed, false)
+  assert.match(rows[1].notice, /尚未归档/)
+  assert.match(rows[0].reason, /排队消息/)
+  const next = { text: '执行吧' }
+  await app.command('main', next, first)
+  await call(next, 'list')
+  await call(next, 'archive', 'a')
+  assert.deepEqual(changes, [['a', false]])
+  for (const text of ['预览归档和取消归档会话', '预览会话，先别归档', '预览归档会话并清空队列']) {
+    const turn = { text }
+    await call(turn, 'list')
+    await assert.rejects(call(turn, 'preview', 'b'), /明确指令/)
+  }
+})
+
+test('巡查明确取消点名计划后撤下旧提醒，其他计划保留，取消本身不生成提醒', async () => {
+  for (const [text, cancel] of [
+    ['取消刚才的海蓝样稿计划，明早不用提交了。只回复收到。', true],
+    ['取消海蓝样稿计划', true],
+    ['> 取消海蓝样稿计划\n\n不用管', false],
+    ['取消海蓝样稿计划吗？', false],
+    ['请不要取消海蓝样稿计划', false],
+    ['取消刚才的另一份计划', false],
+    ['取消刚才的计划', false],
+  ]) {
+    const { app, status } = patrolHost()
+    status.instructions = [
+      { text: '明早八点半前我要提交海蓝样稿，等我自己处理。只回复收到。', seq: 1, time: today },
+      { text: '明早八点前完成月白清单', seq: 2, time: today },
+    ]
+    await app.patrol(new Date(today))
+    assert.equal(app.reminders(today).length, 2)
+    status.instructions.push({ text, seq: 3, time: today })
+    await app.patrol(new Date(today), true)
+    assert.deepEqual(app.reminders(today).map((i) => i.seq).sort(), cancel ? [2] : [1, 2], text)
+  }
+})
+
+test('巡查将本地日期和星期传给模型，日期型计划不传估算的时分', async () => {
+  const { app, status, calls } = patrolHost()
+  status.instructions = [
+    { text: '下周一下午三点半前完成月白清单。只回复收到。', seq: 1, time: today },
+    { text: '明天提交备份计划', seq: 2, time: today },
+  ]
+  await app.patrol(new Date(today), true)
+  const { now, facts } = JSON.parse(calls[0].facts)
+  assert.equal(now, '2026-12-24 周四 09:00')
+  assert.equal(facts[0].at, '2026-12-28 周一 15:30')
+  assert.equal(facts[1].at, '2026-12-25 周五')
+})
+
+test('巡查不因重名、外部指令或截断消息撤下计划，能撤下窗口外唯一的旧提醒', async () => {
+  for (const kind of ['duplicate', 'external', 'clipped', 'direct']) {
+    const { app, status } = patrolHost()
+    status.instructions = [{ text: '明早八点半之前提交样稿', seq: 1, time: today }]
+    if (kind === 'duplicate') status.instructions.push({ text: '明早九点前再提交样稿', seq: 2, time: today })
+    await app.patrol(new Date(today))
+    status.instructions = [{
+      text: '取消样稿计划',
+      seq: 5,
+      time: today,
+      external: kind === 'external',
+      clipped: kind === 'clipped',
+    }]
+    await app.patrol(new Date(today), true)
+    assert.equal(app.reminders(today).length, kind === 'duplicate' ? 2 : kind === 'direct' ? 0 : 1, kind)
+  }
 })
