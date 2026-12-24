@@ -87,6 +87,7 @@ async function rpc(method, request = {}) {
                 ? {}
                 : method === 'commands/execute' ||
                     method.startsWith('goals/') ||
+                    method === 'pluginManager/setBundleEnabled' ||
                     method === 'agentTeams/setEnabled'
                   ? request
                   : { request },
@@ -233,6 +234,19 @@ try {
   assert.deepEqual(await measureChat(), baseline)
   console.log('PASS 安装前后普通会话系统指令和工具定义一致')
   requests.length = 0
+  // Exercise the real Cordis teardown and reactivation in the same host process.
+  const beforeReload = await snapshot()
+  for (const enabled of [false, true, false, true]) {
+    const result = await rpc('pluginManager/setBundleEnabled', { name: label, enabled })
+    assert.equal(result.application, 'applied', JSON.stringify(result))
+    if (enabled) {
+      const afterReload = await snapshot()
+      assert.deepEqual(afterReload.settings, beforeReload.settings)
+      assert.equal(afterReload.revision, beforeReload.revision)
+    }
+  }
+  assert.equal(requests.length, 0)
+  console.log('PASS 同一宿主连续两次停用和启用，保留设置且未调用模型')
   if (currentGrants) {
     const { revision, settings } = await snapshot()
     assert.deepEqual(settings, currentGrants)
@@ -417,7 +431,7 @@ try {
       ),
     '跨会话召回',
   )
-  console.log('PASS 标准模式完整工具集加 14 个助理工具，按本轮内容召回，新会话记得确认的事实')
+  console.log('PASS 标准模式完整工具集加 15 个助理工具，按本轮内容召回，新会话记得确认的事实')
   const memoryId = JSON.stringify(
     requests.find(
       (r) =>

@@ -230,6 +230,7 @@ function bindTurnTools(ctx: any, app: Assistant) {
 
 export async function apply(ctx: any) {
   const domain = await ctx.storageDomain.open(spec)
+  ctx.effect(() => () => domain.close())
   const dir = dshHomePath('gw-assistant')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const memory = new Memory(join(dir, 'index.sqlite'))
