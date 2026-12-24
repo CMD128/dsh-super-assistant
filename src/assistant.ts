@@ -13,7 +13,13 @@ import {
   type PatrolRecord,
   type Item,
 } from './patrol.ts'
-import { sessionIntent, sessionRequest, type SessionChecks } from './lifecycle.ts'
+import {
+  confirmsSessionPlan,
+  sessionInstruction,
+  sessionIntent,
+  sessionPreview,
+} from './session-intent.ts'
+import { sessionRequest, type SessionChecks, type SessionPlan } from './lifecycle.ts'
 import { followDefaults } from './follow-defaults.ts'
 import {
   readBudget,
@@ -309,6 +315,8 @@ type DeliverySlot = {
 export type OwnerTurn = {
   sessions?: SessionChecks
   previousSessions?: SessionChecks
+  sessionPlan?: SessionPlan
+  confirmedSessions?: SessionPlan
   goals?: Map<string, GoalRead>
   images?: ImageRef[]
   targets?: Target[]
@@ -956,6 +964,8 @@ export class Assistant {
 
   async command(callerId: string, turn: OwnerTurn, previous?: OwnerTurn, signal?: AbortSignal) {
     if (previous?.sessions) turn.previousSessions = previous.sessions
+    if (previous?.sessionPlan && !previous.consumed && confirmsSessionPlan(turn.text))
+      turn.confirmedSessions = previous.sessionPlan
     const text = turn.text.trim()
     const stop =
       /^(?:请|帮我|请帮我)?(?:暂停|停|停下|停止|中断|打断)(?:当前任务|这项任务|本轮|执行|一下)?(?:吧)?[。！!]?$/u.test(
@@ -2781,21 +2791,33 @@ export class Assistant {
     const { action, workspaceId, sessionIds, itemIds } = sessionRequest.parse(input)
     const { revision, settings } = this.config()
     const grant = settings.workspaces.find((w) => w.id === workspaceId)
-    if (!grant?.read) throw Error('需要允许阅读该工作区')
+    if (!grant?.read) throw Error('该工作区不可读，请核对工作区完整 ID 和「允许阅读」授权')
+    const preview = action === 'preview' ? sessionPreview(turn.text) : undefined
+    const plan = turn.confirmedSessions
     if (action !== 'list') {
-      if (
-        turn.consumed ||
-        !grant.deliver ||
-        settings.mode !== 'unrestricted' ||
-        !sessionIntent(turn.text, action)
-      )
-        throw Error('仅无限制模式允许按用户明确指令管理获准工作区的会话')
+      if (turn.consumed) throw Error('本轮已处理，请核对回执，勿重复提交')
+      if (!grant.deliver) throw Error('当前工作区仅可阅读，管理会话需要「允许管理」')
+      if (settings.mode !== 'unrestricted') throw Error('当前执行方式不允许管理会话，需要「无限制模式」')
+      if (plan) {
+        if (plan.revision !== revision) throw Error('设置或权限已变化，请重新预览')
+        if (
+          action !== plan.action ||
+          workspaceId !== plan.workspaceId ||
+          sessionIds?.length !== plan.sessionIds.length ||
+          !sessionIds.every((id) => plan.sessionIds.includes(id))
+        )
+          throw Error('操作或目标与上轮预览不一致，不能更换、增减会话或清理排队消息')
+      } else if (action === 'preview' ? !preview : !sessionIntent(turn.text, action)) {
+        const label = { archive: '归档会话', restore: '取消归档', remove: '清理指定排队消息', preview: '预览会话操作' }
+        throw Error('未执行。引用仅作背景，未收到' + label[action] + '的明确指令。请回答当前问题，不要重试或排查配置。')
+      }
       if (!sessionIds || (action === 'remove' && !itemIds)) throw Error('请明确指定会话和待移除消息的完整 ID')
       for (const id of sessionIds) {
         const seen = turn.sessions?.get(id)
         if (seen?.revision !== revision || seen.workspaceId !== workspaceId)
           throw Error('先在本轮 list 核对会话')
       }
+      if (plan) turn.consumed = true
     }
     const check = () => {
       if (this.saving || revision !== this.config().revision) throw Error('权限已变化，请重新查询')
@@ -2812,6 +2834,7 @@ export class Assistant {
       itemIds!.some((key) => !targets.some((id) => turn.sessions!.get(id)?.items.has(key)))
     )
       throw Error('只可清理本轮核对过的排队消息')
+    const ready: string[] = []
     for (const id of targets) {
       const session = list.find((s) => s.id === id)
       const removed: string[] = []
@@ -2864,7 +2887,7 @@ export class Assistant {
         if (action === 'remove') {
           const seen = turn.sessions!.get(id)!
           const prior = turn.previousSessions?.get(id)
-          const recent = /刚才|上次|之前|上一批|那批/.test(turn.text)
+          const recent = /刚才|上次|之前|上一批|那批/.test(sessionInstruction(turn.text))
           for (const key of itemIds!) {
             if (!seen.items.has(key)) continue
             remaining.delete(key)
@@ -2885,10 +2908,16 @@ export class Assistant {
           }
           if (!removed.length) throw Error('没有匹配的指定排队消息')
         } else {
-          if (archived !== (action === 'restore')) throw Error('已处于目标状态')
+          const restore = (preview ?? action) === 'restore'
+          if (archived !== restore) throw Error('已处于目标状态')
           if (state.queue.length) throw Error('仍有 ' + state.queue.length + ' 条排队消息，未清理')
           check()
-          await this.transport.archive(id, action === 'restore')
+          if (preview) {
+            ready.push(id)
+            results.push({ id, title: session.title, action: preview, ready: true, executed: false })
+            continue
+          }
+          await this.transport.archive(id, restore)
         }
         results.push({ id, executed: true, removed, queued: state.queue.length })
       } catch (error) {
@@ -2896,6 +2925,7 @@ export class Assistant {
           id,
           executed: false,
           removed,
+          ...(preview ? { ready: false, title: session?.title } : {}),
           reason: error instanceof Error ? error.message : String(error),
         })
       } finally {
@@ -2903,6 +2933,13 @@ export class Assistant {
       }
     }
     check()
+    if (preview) {
+      if (turn.sessionPlan) {
+        turn.consumed = true
+        throw Error('本轮有多份预览，请重新指定唯一一批会话')
+      }
+      if (ready.length) turn.sessionPlan = { action: preview, workspaceId, revision, sessionIds: ready }
+    }
     if (action === 'remove' && remaining.size) results.push({ executed: false, unmatched: [...remaining] })
     return results
   }

@@ -4462,3 +4462,162 @@ test('巡查仅有日期时标明估算，按主机时区传给模型，回执�
   assert.notEqual(item.summary, text)
   assert.equal(item.dayOnly, true)
 })
+
+const quotedArchive = '> 另外，我这边没有「归档会话」的原生工具，只能做停止、追问、追加；归档动作要在 DSH Web 会话列表里操作。\n\n现在呢？'
+
+function sessionHost(saved = { ...settings, mode: 'unrestricted' }) {
+  const { open, transport } = setup(saved)
+  const app = open()
+  const changes = []
+  const sessions = ['a', 'b', 'c'].map((id) => ({ id, workspaceId: 'w1', title: id, archived: false }))
+  const queue = [{ id: 'queued', text: '待处理', stamp: 'v1' }]
+  transport.list = async () => ({ ...directory, sessions: [...sessions, directory.sessions[0]] })
+  transport.contains = (_, id, hidden = false) => sessions.some((s) => s.id === id && s.archived === hidden)
+  transport.sessionQueue = async (id) => ({ busy: false, queue: id === 'c' ? queue : [] })
+  transport.archive = async (id, restore) => {
+    changes.push([id, restore])
+    sessions.find((s) => s.id === id).archived = !restore
+  }
+  transport.removeQueued = async (id, key) => changes.push([id, key])
+  const call = (turn, action, sessionIds, itemIds) =>
+    app.manageSessions(turn, { action, workspaceId: 'w1', sessionIds, itemIds })
+  return { app, call, changes, sessions, queue }
+}
+
+test('引用上文问现在呢只查能力，不能按引用文字归档、恢复或删队列', async () => {
+  const { call, changes } = sessionHost()
+  for (const text of [
+    quotedArchive,
+    '> 归档会话\n\n现在呢',
+    '> 归档会话\r\n> 清空队列\r\n\r\n执行吧',
+    '  > 清理排队指令\n\n收到',
+    '> 取消归档会话',
+  ]) {
+    const turn = { text }
+    await call(turn, 'list')
+    await assert.rejects(call(turn, 'archive', 'a'), /明确指令/)
+    await assert.rejects(call(turn, 'remove', 'c', 'queued'), /明确指令/)
+    await assert.rejects(call(turn, 'restore', 'a'), /明确指令/)
+  }
+  assert.deepEqual(changes, [])
+})
+
+test('引用里有疑问和清理建议，引用外只要求归档，逐项跳过队列', async () => {
+  const { call, changes } = sessionHost()
+  const turn = { text: '> 需要清空排队消息吗？\n\n请归档这些会话，队列保留。' }
+  await call(turn, 'list')
+  const batch = await call(turn, 'archive', 'a,c')
+  assert.deepEqual(batch.map((r) => r.executed), [true, false])
+  await assert.rejects(call(turn, 'remove', 'c', 'queued'), /明确指令/)
+  assert.deepEqual(changes, [['a', false]])
+})
+
+test('引用上文报错区分意图、授权、模式与重复处理', async () => {
+  const turn = { text: quotedArchive }
+  const { call } = sessionHost()
+  await call(turn, 'list')
+  await assert.rejects(call(turn, 'archive', 'a'), /引用.*明确指令/)
+  const direct = { text: '归档会话' }
+  await assert.rejects(call({ ...direct, consumed: true }, 'archive', 'a'), /本轮已处理/)
+  await assert.rejects(sessionHost(settings).call(direct, 'archive', 'a'), /无限制模式/)
+  const grants = [{ id: 'w1', read: true, deliver: false }]
+  const readOnly = sessionHost({ ...settings, mode: 'unrestricted', workspaces: grants })
+  await assert.rejects(readOnly.call(direct, 'archive', 'a'), /允许管理/)
+})
+
+test('会话预览只把明确选中的可操作项带到下一轮，短追认不能改派、扩大、清队列或重放', async () => {
+  const { app, call, changes, queue } = sessionHost()
+  const preview = { text: '先列出拟归档的会话' }
+  await call(preview, 'list')
+  await assert.rejects(call(preview, 'archive', 'a'), /明确指令/)
+  const rows = await call(preview, 'preview', 'a,c')
+  assert.deepEqual(rows.map((r) => r.ready), [true, false])
+  assert.deepEqual(changes, [])
+  queue.length = 0
+  const next = { text: '执行吧' }
+  await app.command('main', next, preview)
+  await assert.rejects(call(next, 'archive', 'a'), /list/)
+  await call(next, 'list')
+  await assert.rejects(call(next, 'archive', 'a,b'), /预览/)
+  await assert.rejects(call(next, 'archive', 'c'), /预览/)
+  await assert.rejects(call(next, 'restore', 'a'), /预览/)
+  await assert.rejects(call(next, 'remove', 'a', 'm'), /预览/)
+  await call(next, 'archive', 'a')
+  await assert.rejects(call(next, 'archive', 'a'), /本轮已处理/)
+  assert.deepEqual(changes, [['a', false]])
+  const again = { text: '就这些' }
+  await app.command('main', again, next)
+  await call(again, 'list')
+  await assert.rejects(call(again, 'archive', 'a'), /明确指令/)
+})
+
+test('会话追认需同一工作区的明确预览，普通查询、引用、否定和权限修订不生效', async () => {
+  for (const text of ['哪些会话可以归档？', '> 先列出拟归档的会话\n\n现在呢', '不要预览归档会话']) {
+    const { app, call } = sessionHost()
+    const first = { text }
+    await call(first, 'list')
+    await assert.rejects(call(first, 'preview', 'a'))
+    const next = { text: '按刚才说的办' }
+    await app.command('main', next, first)
+    await call(next, 'list')
+    await assert.rejects(call(next, 'archive', 'a'), /明确指令/)
+  }
+  const { app, call, changes } = sessionHost({
+    ...settings,
+    mode: 'unrestricted',
+    workspaces: [...settings.workspaces, { id: 'w2', read: true, deliver: true }],
+  })
+  const first = { text: '预览归档会话' }
+  await call(first, 'list')
+  await call(first, 'preview', 'a')
+  for (const text of ['> 执行吧', '先别执行吧', '执行吧？', '> 其他操作\n\n执行吧']) {
+    const turn = { text }
+    await app.command('main', turn, first)
+    assert.equal(turn.confirmedSessions, undefined)
+  }
+  const confirm = { text: '按刚才说的办' }
+  await app.command('main', confirm, first)
+  await assert.rejects(
+    app.manageSessions(confirm, { action: 'archive', workspaceId: 'w2', sessionIds: 'a' }),
+    /预览/,
+  )
+  await app.save({ revision: 1, settings: { ...settings, mode: 'unrestricted', autoHide: 'day' } })
+  const next = { text: '执行吧' }
+  await app.command('main', next, first)
+  await call(next, 'list')
+  await assert.rejects(call(next, 'archive', 'a'), /权限|设置/)
+  assert.deepEqual(changes, [])
+})
+
+test('会话预览恢复后复核忙碌、排队状态，逐项跳过且保留新到消息', async () => {
+  const { app, call, sessions, changes, queue } = sessionHost()
+  for (const s of sessions) s.archived = true
+  queue.length = 0
+  const first = { text: '预览取消归档会话' }
+  await call(first, 'list')
+  const rows = await call(first, 'preview', 'a,b,c')
+  assert.ok(rows.every((r) => r.ready && r.action === 'restore'))
+  const next = { text: '就这些' }
+  await app.command('main', next, first)
+  await call(next, 'list')
+  sessions[1].busy = true
+  queue.push({ id: 'late', text: '新到的指令', stamp: 'v2' })
+  const result = await call(next, 'restore', 'b,c,a')
+  assert.match(result[0].reason, /运行/)
+  assert.match(result[1].reason, /排队/)
+  assert.deepEqual(changes, [['a', true]])
+  assert.equal(queue[0].id, 'late')
+})
+
+test('会话预览有多批时，即使后一批全部跳过也不能追认第一批', async () => {
+  const { app, call, changes } = sessionHost()
+  const first = { text: '预览归档会话' }
+  await call(first, 'list')
+  await call(first, 'preview', 'a')
+  await assert.rejects(call(first, 'preview', 'c'), /多份预览/)
+  const next = { text: '按刚才说的办' }
+  await app.command('main', next, first)
+  await call(next, 'list')
+  await assert.rejects(call(next, 'archive', 'a'), /明确指令/)
+  assert.deepEqual(changes, [])
+})

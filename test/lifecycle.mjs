@@ -18,6 +18,64 @@ export async function lifecycle({ workspace, create, rpc, ask, model, snapshot, 
   const idle = async (sessionId) => until(async () => !(await state(sessionId)).running, '等待原生空闲')
   await idle(target)
   const visible = async () => (await snapshot()).sessions.some((s) => s.id === target)
+  const turns = (start) => requests.slice(start).filter((r) => r.tools?.some((t) => t.name === 'assistant_sessions'))
+  const exercise = async (marker, first, then, message = marker) => {
+    model.commands.unshift({ marker, ...first, then })
+    const start = requests.length
+    await ask(main, message)
+    await until(() => turns(start).length >= 3, marker)
+    await idle(main)
+    return turns(start).slice(1).map((r) => JSON.stringify(r.messages.at(-1)))
+  }
+  const sessions = (action, sessionIds) => ({
+    tool: 'assistant_sessions',
+    args: { action, workspaceId, sessionIds },
+  })
+  const answer = await exercise(
+    '现在呢？',
+    sessions('archive', target),
+    { tool: 'bash', args: { command: 'printf unexpected-command', description: '模拟误查配置' } },
+    '> 另外，我这边没有「归档会话」的原生工具，只能做停止、追问、追加。\n\n现在呢？',
+  )
+  assert.match(answer[0], /本轮只问归档能力/)
+  assert.match(answer[1], /本轮只问归档能力/)
+  assert.ok(await visible())
+  console.log('PASS 引用旧答复只问现在呢，阻止误归档和 Bash 排查')
+
+  const candidate = await create(workspaceId, 'standard')
+  const inList = async () => (await snapshot()).sessions.some((s) => s.id === candidate)
+  let resume
+  model.previewHold = new Promise((resolve) => {
+    resume = resolve
+  })
+  try {
+    const marker = '预览归档会话'
+    model.commands.unshift({ marker, ...sessions('list'), then: sessions('preview', candidate) })
+    const start = requests.length
+    await ask(main, marker)
+    await until(() => turns(start).length >= 3, '等待预览工具返回')
+    await rpc('session/cancel', { sessionId: main })
+    await idle(main)
+  } finally {
+    resume()
+    model.previewHold = undefined
+  }
+  const afterCancel = requests.length
+  await ask(main, '执行吧')
+  await until(() => turns(afterCancel).length, '追认中断的预览')
+  await idle(main)
+  assert.match(JSON.stringify(turns(afterCancel)[0].messages.at(-1)), /预览未完整结束/)
+  assert.ok(await inList())
+  console.log('PASS 预览后回话中断，短追认不能归档')
+
+  const preview = await exercise('先列出拟归档的会话', sessions('list'), sessions('preview', candidate))
+  assert.match(preview[1], /ready/)
+  assert.ok(await inList())
+  await exercise('按预览执行', sessions('list'), sessions('archive', candidate))
+  assert.ok(!(await inList()))
+  assert.ok(await visible())
+  console.log('PASS 只读预览后明确追认，复核并归档唯一选中项')
+
   for (const [action, marker] of [
     ['archive', '归档验证工作区的普通会话'],
     ['restore', '取消归档验证工作区的普通会话'],

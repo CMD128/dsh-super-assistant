@@ -34,6 +34,7 @@ export async function model() {
       /整理日报布局|检查文件同步状态/.test(last)
     )
       await model.hold
+    if (last.includes('tool_result') && last.includes('ready')) await model.previewHold
     if (last.includes('tool_result') && last.includes('tracking')) await model.reportHold
     const writer =
       !data.tools?.some((t) => t.name === 'assistant_draft') && data.tools?.some((t) => t.name === 'write')

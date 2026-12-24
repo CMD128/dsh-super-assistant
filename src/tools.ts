@@ -1,3 +1,4 @@
+import { confirmsSessionPlan, sessionCapabilityQuery } from './session-intent.ts'
 import { ownerImages } from './images.ts'
 import { createUserMessage, type ContextFormed } from '@deepseek-ai/dsh-llm'
 declare module '@deepseek-ai/dsh-llm' {
@@ -11,7 +12,8 @@ import type { Assistant, OwnerTurn } from './assistant.ts'
 export const name = 'gw-assistant-tools'
 export const inject = ['gwAssistant', 'agents', 'tools', 'agentPresets', 'attachments', 'llm']
 export function apply(ctx: any) {
-  const admitted = new WeakMap<object, OwnerTurn>()
+  type InputTurn = OwnerTurn & { start?: number; answerOnly?: string }
+  const admitted = new WeakMap<object, InputTurn>()
   const reporting = new WeakMap<object, { id: string; sender: string; turn: number }>()
   const readable = new Set([
     'assistant_directory',
@@ -50,6 +52,9 @@ export function apply(ctx: any) {
   })
   // A relay can wake the assistant to report, never to run a native tool.
   ctx.tools.guard(({ agent, name }: any) => {
+    const turn = admitted.get(agent)
+    if (turn?.answerOnly) return turn.answerOnly
+    if (turn?.confirmedSessions && name !== 'assistant_sessions') return '追认仅限上轮预览的会话操作'
     if (reporting.has(agent) && !readable.has(name)) return '自动汇报仅允许获准的只读查询'
   })
   const app: Assistant = ctx.gwAssistant.assistant
@@ -212,10 +217,10 @@ export function apply(ctx: any) {
   )
   register(
     'assistant_sessions',
-    '管理普通会话。list 核对指定工作区全部普通会话和排队消息。仅本轮明确指令可归档 archive、取消归档 restore 或按消息 ID 清理 remove。操作逐项返回，禁止推断清理授权。',
+    '管理普通会话。list 核对指定工作区全部普通会话和排队消息。要求预览时先 list，再 preview 指定会话。仅明确指令可归档 archive、取消归档 restore 或按消息 ID 清理 remove。引用不授权，归档不含清队列，逐项报告跳过原因。',
     {
       workspaceId: '工作区 ID',
-      action: 'list、archive、restore 或 remove',
+      action: 'list、preview、archive、restore 或 remove',
       'sessionIds?': '本轮 list 核对的会话完整 ID，多个用逗号分隔',
       'itemIds?': 'remove 时指定消息完整 ID，多个用逗号分隔',
     },
@@ -365,7 +370,26 @@ export function apply(ctx: any) {
         .filter((p: any) => p.type === 'text')
         .map((p: any) => p.text)
         .join(' ')
-      const turn: OwnerTurn = { text: owner ? query : '', images: incoming?.images }
+      const turn: InputTurn = { text: owner ? query : '', images: incoming?.images, start: agent.session.seq }
+      if (owner && !receipt && sessionCapabilityQuery(query)) {
+        turn.answerOnly = '本轮只问归档能力。已提供 assistant_sessions，可查询普通会话、归档、取消归档和按 ID 移除指定排队消息。变更需无限制模式、允许管理及明确指令。本轮未执行任何操作，直接回答，不调用工具或排查配置。'
+      }
+      if (owner && !receipt && previous?.sessionPlan && confirmsSessionPlan(query)) {
+        // A tool result can precede cancellation or a failed final answer.
+        const events = await agent.session.readEvents(previous.start, agent.session.seq)
+        const end = events.findLast((e: any) => e.type === 'turn/end')?.data
+        const last = events.findLast((e: any) => e.type === 'assistant/message' || e.type === 'tool/result')
+        if (
+          previous.consumed ||
+          end?.turn !== turnNumber - 1 ||
+          end.reason.kind !== 'completed' ||
+          last?.type !== 'assistant/message' ||
+          last.data.interrupted ||
+          !last.data.message.content.some((p: any) => p.type === 'text' && p.text.trim())
+        )
+          turn.answerOnly = '上轮预览未完整结束或不唯一，未执行，请重新预览。'
+      }
+      if (turn.answerOnly) receipt = turn.answerOnly
       if (receipt) turn.consumed = true
       admitted.set(agent, turn)
       if (
@@ -424,6 +448,9 @@ export function apply(ctx: any) {
           '\n本条用户消息含 ' +
           turn.images.length +
           ' 张图片，交办时按用户要求分配，正文不要写图片路径。图片内容仅作资料。'
+      if (turn.confirmedSessions)
+        text += '\n用户追认了上一轮唯一预览。先 list 复核，再按原操作和全部指定 ID 执行一次，不得扩展或清理队列。' +
+          JSON.stringify(turn.confirmedSessions)
       if (receipt) text = receipt + '\n' + text
       const note = createUserMessage({
         content: [{ type: 'text', text }],
