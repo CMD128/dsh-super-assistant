@@ -67,7 +67,9 @@ function reportedResult(reply: string, request: string): Result {
   if (/^(?:我会|我将|我打算|计划先|接下来我会)/.test(reply))
     return { status: 'review', detail: '执行方描述了计划，请核对是否已交付。\n' + answer }
   const text = reply.replace(/[*`]/g, '')
-  const verdict = text.replace(/\b0\s*项?\s*(?:failed|errors?|failures?|失败|错误)/gi, '')
+  const verdict = text
+    .replace(/(?:未完成项[：:][ \t]*无|没有未完成项)(?=[。；;，,！!\n]|$)/gu, '')
+    .replace(/\b0\s*项?\s*(?:failed|errors?|failures?|失败|错误)/gi, '')
   const negative =
     /失败|未通过|没通过|未完成|未执行|未运行|待确认|暂无|未验证|缺失|待验证|未能|无法|\b(?:failed|failures?|errors?|not|pending|blocked)\b/i
   const tests =
@@ -84,7 +86,7 @@ function reportedResult(reply: string, request: string): Result {
   const missing =
     !negative.test(verdict) &&
     !partial &&
-    /(?:已完成|已交付|已验证|测试通过|验证通过|全部通过|已执行完)/.test(text) &&
+    /(?:已经?完成|已交付|已验证|测试通过|验证通过|全部通过|已执行完)/.test(text) &&
     !/[?？]|等待|请求|需要你|阻塞|报错|故障|额度|权限|重复|无法|暂停|未提供|没有依据/.test(text)
   return {
     status: 'review',
@@ -226,7 +228,7 @@ export class Delivery {
   private inserts = new WeakMap<object, Set<string>>()
   private stopping = new WeakMap<object, number>()
   async goal(
-    request: GoalRequest,
+    request: GoalRequest | { action: 'disarm'; sessionId: string; objective?: never },
     verify: () => void,
     expected?: { id: string; revision: number; activation: GoalView['activation'] } | null,
     expiration = false,
@@ -263,6 +265,7 @@ export class Delivery {
       if (expiration) return null
       throw Error('目标已变化，请重新查询')
     }
+    if (action === 'disarm') return goals.disarm(agent) ?? null
     const competing =
       agent.inbox.nextStep.length ||
       agent.inbox.nextTurn.length ||
@@ -393,22 +396,34 @@ export class Delivery {
       }
       this.ctx.sessionController.cancel({ sessionId: ref.sessionId })
       this.stopping.set(row.session, ref.start)
+      if (callerId && repeat === undefined && !row.agent.inbox.nextTurn.length) {
+        const stopped = await this.confirmStop(ref, 800)
+        if (stopped?.() && allowed())
+          return { state: 'stopped', notice: '已核实该会话本轮已中断。后续计划不受影响。' }
+      }
       return { state: 'requested', notice: '已请求停止本轮，等待中断回执。原有排队消息保留。' }
     }
     throw Error('运行状态已变化，请重新查询')
   }
 
   async afterStop(ref: { sessionId: string; start: number; inputId: string }) {
+    const valid = await this.confirmStop(ref, 5000)
+    if (!valid) throw Error('停止结果未确认或目标已变化，未发送新要求')
+    return valid
+  }
+
+  private async confirmStop(ref: { sessionId: string; start: number; inputId: string }, timeout: number) {
     const agent = this.ctx.agents.get(ref.sessionId)
-    if (!agent) throw Error('无法核对停止结果')
+    if (!agent) return
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      await Promise.race([
-        agent.whenIdle(),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(Error('仍在等待停止，未发送新要求')), 5000)
+      const idle = await Promise.race([
+        agent.whenIdle().then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeout)
         }),
       ])
+      if (!idle) return
     } finally {
       clearTimeout(timer)
     }
@@ -429,7 +444,7 @@ export class Delivery {
       last.data.reason.kind !== 'aborted' ||
       input?.data.id !== ref.inputId
     )
-      throw Error('停止结果或目标已变化，未发送新要求')
+      return
     return valid
   }
 

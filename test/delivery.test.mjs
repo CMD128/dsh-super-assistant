@@ -269,6 +269,10 @@ test('仅把可核对的结果标作完成，空泛或相互矛盾的回报保�
     ['依据：npm test，3 项测试通过，1 项失败', 'review'],
     ['3 passed, 1 failed', 'review'],
     ['未完成，3 项测试通过', 'review'],
+    ['**未完成项：** 无。\n依据：清单.txt 中 14 + 27 + 32 = 73', 'completed'],
+    ['没有未完成项。\n依据：清单.txt 逐行核对', 'completed'],
+    ['未完成项：无法核对。\n依据：清单.txt', 'review'],
+    ['未完成项：无。测试未通过。\n依据：清单.txt', 'review'],
     ['依据：npm test 未通过', 'review'],
     ['1/3 项测试通过', 'review'],
     ['依据：测试报告缺失 reports/test.md', 'review'],
@@ -774,4 +778,15 @@ test('不同文件读取出错后执行方仍有交付，回执保留错误与�
   assert.match(out.detail, /结果为 84/)
   assert.doesNotMatch((await result(false)).detail, /84/)
   assert.doesNotMatch((await result(true, true)).detail, /84/)
+})
+
+test('已完成的常见表达在缺少依据时可补问，保留待核对', async () => {
+  for (const text of ['已完成', '已经完成', '未完成项：无。已经完成']) {
+    const response = await history([start(1), input('mine'), answer(1, text), end(1, 'completed')]).inspect(
+      's1',
+      'mine',
+    )
+    assert.equal(response.status, 'review')
+    assert.equal(response.missingEvidence, true, text)
+  }
 })

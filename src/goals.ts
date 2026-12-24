@@ -18,6 +18,27 @@ export const goalTracking = z.object({
 })
 export type GoalTracking = z.infer<typeof goalTracking>
 
+// Only the action clause authorizes a mutation. The rest is either literal content
+// or a separate reporting instruction, never permission to resume an old goal.
+export function goalInstruction(text: string, action: GoalRequest['action']) {
+  const command =
+    action === 'create' || action === 'edit' ? text.trim().split(/[：:「“"]/u, 1)[0] : text.trim()
+  return command.replace(/(?:不再|不要|无需|不用)(?:另|另外|重复)?(?:发送|发起|发)?(?:任何|新)?交办/gu, '')
+}
+
+export function exactObjective(text: string, objective: string) {
+  const match =
+    /(?:目标|\bgoal\b|持续推进)\s*(?:改为|改成|调整为|设置为|设为|为|是)?\s*[：:]?\s*(.+)$/isu.exec(
+      text.trim(),
+    )
+  if (!match) return false
+  const body = match[1].trim()
+  const quoted = /^(?:「([\s\S]*)」|“([\s\S]*)”|"([\s\S]*)")[。！!]?$/u.exec(body)
+  return quoted
+    ? objective === (quoted[1] ?? quoted[2] ?? quoted[3])
+    : body === objective || body === objective + '。'
+}
+
 export function explicitGoal(text: string, action: Exclude<GoalRequest['action'], 'get'>) {
   const verbs = {
     create: /创建|新建|设置|设定|开启|启动|设为|设个|建立|持续推进/,
@@ -25,7 +46,12 @@ export function explicitGoal(text: string, action: Exclude<GoalRequest['action']
     pause: /暂停|停止|停下/,
     resume: /恢复|继续|重新启动|重启|重新激活/,
   }
-  const instruction = text.split(/[：:「“"]/u)[0]
+  const instruction = goalInstruction(text, action)
+  if (action === 'resume' || action === 'pause') {
+    // “用户创建的目标” describes the target, unlike “创建目标” or “修改目标为继续…”.
+    const command = instruction.replace(/(?:创建|新建|设定|设置|修改|更改|编辑|更新|调整)的/g, '')
+    if (verbs.edit.test(command) || /创建|新建|设定|设置/.test(command)) return false
+  }
   return (
     /目标|\bgoal\b|持续推进/i.test(instruction) &&
     verbs[action].test(instruction) &&

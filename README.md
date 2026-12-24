@@ -2,7 +2,7 @@
 
 在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的一个主会话里，把任务交给不同工作区，跟踪进度，在原会话收到结果。Markdown 笔记保存在你选定的目录里。
 
-**0.8.0-alpha.4 开发版** · [安装与使用](USAGE.md) · [English](#english) · [MIT](LICENSE)
+**0.8.0-alpha.4.1 开发版** · [安装与使用](USAGE.md) · [English](#english) · [MIT](LICENSE)
 
 ## 本版变化
 

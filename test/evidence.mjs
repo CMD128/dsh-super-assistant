@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-export async function evidence({ workspace, create, rpc, ask, model, snapshot, until, page }) {
+export async function evidence({ workspace, create, rpc, ask, model, snapshot, until, requests, page }) {
   const main = await create(await workspace('补证助理'), 'gw-assistant')
   const workspaceId = await workspace('验证项目')
   const sessionId = await create(workspaceId, 'standard')
@@ -30,6 +30,7 @@ export async function evidence({ workspace, create, rpc, ask, model, snapshot, u
     tool: 'assistant_draft',
     args: { kind: 'task', body, workspaceId, sessionId },
   })
+  const first = requests.length
   await ask(main, marker)
   const task = await until(
     async () => (await snapshot()).tasks.find((t) => t.callerId === main && t.status === 'completed'),
@@ -49,5 +50,20 @@ export async function evidence({ workspace, create, rpc, ask, model, snapshot, u
   )
   assert.equal(inputs.length, 2)
   assert.match(JSON.stringify(inputs[1].event.data.content), /不要重新执行/)
+  const follow = requests.slice(first).find((r) => JSON.stringify(r.messages).includes('只补充上一条交办'))
+  assert(follow)
+  assert.deepEqual(
+    (follow.tools ?? []).map((t) => t.name),
+    [],
+  )
+  const next = requests.length
+  await ask(sessionId, '测试补问结束后工具恢复')
+  await until(
+    () =>
+      requests
+        .slice(next)
+        .some((r) => r.tools?.some((t) => t.name === 'read') && r.tools?.some((t) => t.name === 'bash')),
+    '常规轮次恢复工具',
+  )
   console.log('PASS 原生会话只补问一次，单次指令覆盖持续推进，同一任务可追溯两份答复，预算设置生效')
 }

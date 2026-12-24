@@ -2838,6 +2838,10 @@ test('同工作区两个项目不能靠最近更新时间猜测，指定项目�
   await write('星湾', '温度采集已暂停')
   await write('雏鸟', '继续排版，不改配色')
   const undecided = JSON.parse(app.context('继续上次的'))
+  assert.deepEqual(
+    JSON.parse(app.context('继续上次的。只说项目名称和下一步，别做实际操作。')).handoff,
+    undecided.handoff,
+  )
   assert.equal(undecided.handoff.clarify, true)
   assert.equal(undecided.handoff.candidates.length, 2)
   assert.doesNotMatch(JSON.stringify(undecided), /不改配色|温度采集/)
@@ -3079,7 +3083,7 @@ test('Goal 操作需要明确指令、管理授权、本轮读取与一致的版
 test('原生 Goal 能操作用户目标，暂停后编辑不恢复，进程重启不偷跑', async () => {
   const { app, run, goals, changes } = goalFixture()
   goals.create(null, { objective: '用户目标' })
-  assert.equal((await run('暂停目标', 'pause')).goal.phase, 'paused')
+  assert.equal((await run('请暂停用户创建的目标', 'pause')).goal.phase, 'paused')
   assert.equal((await run('修改目标 校对文档', 'edit', '校对文档')).goal.phase, 'paused')
   const receipt = await run('恢复目标', 'resume')
   assert.equal(receipt.goal.activation, 'armed')
@@ -3176,7 +3180,7 @@ test('只向要求验证且缺依据的原会话补问，读取不发送，并�
   }
 })
 test('补证遇到重复结果或插话就停止，保留原始回执，授权变化也不再发', async () => {
-  for (const reason of ['repeat', 'busy', 'revoked', 'timeout', 'optout']) {
+  for (const reason of ['repeat', 'busy', 'siblingBusy', 'siblingPending', 'revoked', 'timeout', 'optout']) {
     const { open, rows, transport } = setup({ ...settings, mode: 'unrestricted' })
     const app = open()
     let count = 0
@@ -3206,6 +3210,36 @@ test('补证遇到重复结果或插话就停止，保留原始回执，授权�
         settings: { ...settings, workspaces: [{ id: 'w1', read: true, deliver: false }] },
         revision: 1,
       })
+    if (reason.startsWith('sibling')) {
+      const contains = transport.contains
+      transport.contains = (w, id) => (w === 'w1' && id === 'sibling') || contains(w, id)
+      transport.list = async () => ({
+        ...directory,
+        sessions: [
+          ...directory.sessions,
+          {
+            id: 'sibling',
+            workspaceId: 'w1',
+            title: '并行',
+            busy: reason === 'siblingBusy',
+            assistant: false,
+          },
+        ],
+      })
+    }
+    if (reason === 'siblingPending')
+      rows.set('other', {
+        ...rows.get(taskId),
+        id: 'other',
+        sessionId: 'sibling',
+        follow: undefined,
+        messageId: 'other',
+      })
+    if (reason === 'siblingPending') {
+      const inspect = transport.inspect
+      transport.inspect = async (sid) =>
+        sid === 'sibling' ? { status: 'pending', detail: '正在投递' } : inspect()
+    }
     if (reason === 'timeout') rows.get(taskId).follow.deadline = Date.now() - 10
     for (let i = 0; i < 4; i++) await app.supervise(false)
     assert.equal(count, reason === 'repeat' ? 2 : 1, reason)
@@ -3216,7 +3250,15 @@ test('补证遇到重复结果或插话就停止，保留原始回执，授权�
 })
 
 test('工作区可默认持续推进，单次交办优先，未开启不改变原行为', async () => {
-  for (const mode of ['default', 'once', 'normal']) {
+  for (const mode of [
+    'default',
+    '这次只做一次',
+    '这次只跑一次',
+    '这次只做一遍',
+    '无需持续推进',
+    '不需要持续推进',
+    'normal',
+  ]) {
     const { app, changes, rows, transport } = goalFixture({
       workspaces: [{ id: 'w1', read: true, deliver: true, continuous: mode !== 'normal' }],
     })
@@ -3232,7 +3274,7 @@ test('工作区可默认持续推进，单次交办优先，未开启不改变�
     const result = await app.propose(
       'main',
       { kind: 'task', workspaceId: 'w1', sessionId: 'a', body },
-      { text: '交办' + body + (mode === 'once' ? '，这次只做一次' : '') },
+      { text: '交办' + body + (['normal', 'default'].includes(mode) ? '' : '，' + mode) },
     )
     assert(result.executed)
     assert.equal(!!rows.get(result.taskId).goal, mode === 'default')
@@ -3329,5 +3371,80 @@ test('原生目标受阻、替换或完成均停止续催，保留原因及验�
     )
     assert.equal(app.watching(), false)
     assert.deepEqual(changes, ['create'])
+  }
+})
+
+test('原生目标不能误把编辑正文当作恢复，不能丢失转交限制', async () => {
+  const { run, changes, goals } = goalFixture()
+  await assert.rejects(run('创建目标：请别重启服务，只核对状态', 'create', '重启服务'), /原话|限制/)
+  await assert.rejects(run('创建目标：整理报表，请勿发布', 'create', '整理报表'), /原话|限制/)
+  await assert.rejects(run('创建目标：核对日期和项目名', 'create', '核对日期'), /原话|限制/)
+  assert.equal(
+    (await run('创建目标：「请别重启服务，只核对状态」', 'create', '请别重启服务，只核对状态')).goal.phase,
+    'active',
+  )
+  await run('暂停目标', 'pause')
+  await assert.rejects(run('修改目标为继续校对文档', 'resume'), /明确/)
+  await assert.rejects(run('恢复目标：先不要恢复', 'resume'), /明确/)
+  assert.equal(goals.get().phase, 'paused')
+  assert.deepEqual(changes, ['create', 'pause'])
+  assert.equal((await run('修改目标为继续校对文档', 'edit', '继续校对文档')).goal.phase, 'paused')
+  assert.equal(
+    (await run('恢复目标。只恢复，不再发任何交办，到限时主动通知我。', 'resume')).goal.phase,
+    'active',
+  )
+})
+
+test('助理模式按真实目标核对恢复权限，不相信额外传入的目标文本', async () => {
+  const { goals, run } = goalFixture({ mode: 'assistant' })
+  goals.create(null, { objective: '删除数据并重启服务' })
+  goals.pause(null, goals.get())
+  await assert.rejects(run('恢复目标', 'resume'), /敏感/)
+  await assert.rejects(run('恢复目标', 'resume', '校对文档'), /敏感/)
+  assert.equal(goals.get().phase, 'paused')
+})
+
+test('助理不能向和指定工作区不一致的会话设置目标', async () => {
+  for (const mode of ['assistant', 'unrestricted']) {
+    const { run, changes } = goalFixture({ mode })
+    await assert.rejects(run('给私人工作区的私聊会话创建目标：校对文档', 'create', '校对文档'), /目标.*不符/)
+    assert.deepEqual(changes, [])
+    assert.equal(
+      (await run('给项目甲的测试会话创建目标：校对文档', 'create', '校对文档')).goal.activation,
+      'armed',
+    )
+  }
+})
+
+test('跟踪登记失败时只解除刚授予的目标续行，用户后来改过的目标不受影响', async () => {
+  for (const changed of [false, true]) {
+    const { goals, run, rows } = goalFixture()
+    goals.disarm = () => {
+      goals.get().activation = 'disarmed'
+      return goals.get()
+    }
+    rows.set = () => {
+      if (changed) goals.edit(null, goals.get(), { objective: '新的用户目标' })
+      throw Error('存储失败')
+    }
+    await assert.rejects(
+      run('创建目标：校对文档', 'create', '校对文档'),
+      changed ? /目标已变更|无法解除/ : /已解除/,
+    )
+    assert.equal(goals.get().activation, changed ? 'armed' : 'disarmed')
+  }
+})
+
+test('工作区默认目标也不能截掉否定词后激活', async () => {
+  for (const text of ['交办请别重启服务，只检查状态', '交办请勿重启服务']) {
+    const { app, changes } = goalFixture({
+      workspaces: [{ id: 'w1', read: true, deliver: true, continuous: true }],
+    })
+    const result = await app
+      .propose('main', { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '重启服务' }, { text })
+      .catch((e) => ({ error: e.message }))
+    assert.deepEqual(changes, [])
+    assert(!result.executed)
+    assert.match(result.error ?? result.notice, /原话|限制|核对|确认/)
   }
 })

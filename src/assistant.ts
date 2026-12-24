@@ -1,5 +1,14 @@
+import { followDefaults } from './follow-defaults.ts'
 import { noFollow, followLimits, followState, startFollow, stopReason, evidenceQuestion } from './follow.ts'
-import { explicitGoal, goalRequest, goalTracking, goalProgress, type GoalRead } from './goals.ts'
+import {
+  exactObjective,
+  goalInstruction,
+  explicitGoal,
+  goalRequest,
+  goalTracking,
+  goalProgress,
+  type GoalRead,
+} from './goals.ts'
 import { selectImages, type ImageRef } from './images.ts'
 import {
   reportMode,
@@ -613,7 +622,7 @@ export class Assistant {
     const named = projects.filter((n) => query.toLowerCase().includes(n.title.toLowerCase()))
     const resume =
       /^(?:请|帮我|我们)?(?:继续|接着)(?:做|推进)?(?:(?:上次|之前|刚才|昨天)(?:的|那个)?)?(?:项目|任务|工作)?[吧。！!？? ]*$/
-    if (!named.length && !resume.test(query.trim())) return
+    if (!named.length && !resume.test(query.trim().split(/[。！？!?]/u, 1)[0])) return
     const candidates = named.length ? named : projects
     if (!candidates.length) return
     if (candidates.length > 1)
@@ -670,6 +679,17 @@ export class Assistant {
     })
   }
 
+  private dispatchScope(workspaceId: string, sessionId: string) {
+    const parallel = this.config().settings.parallelSessions === true
+    const overlaps = (row: { workspaceId: string; sessionId: string }) =>
+      row.workspaceId === workspaceId && (!parallel || row.sessionId === sessionId)
+    return {
+      lock: JSON.stringify([workspaceId, parallel ? sessionId : '']),
+      busy: (row: { workspaceId: string; id: string; busy: boolean }) =>
+        row.busy && overlaps({ workspaceId: row.workspaceId, sessionId: row.id }),
+      active: (row: Task) => overlaps(row) && !row.ended && !finished(row.status),
+    }
+  }
   private dispatching = new Set<string>()
   private submitting = new Set<string>()
   // Only messages and tasks survive a restart. Notes, plans and project creation
@@ -769,7 +789,7 @@ export class Assistant {
       fromTask
         ? !workspaces.find((w) => w.id === row.workspaceId)?.continuous
         : !explicitGoal(turn.text, action) ||
-          controlQuestion.test(turn.text.split(/[：:「“"]/u)[0]) ||
+          controlQuestion.test(goalInstruction(turn.text, action)) ||
           /[?？]$/.test(turn.text.trim())
     )
       throw Error('请明确要求操作原生目标，咨询或否定不执行')
@@ -777,31 +797,51 @@ export class Assistant {
     if (
       (action === 'create' || action === 'edit') &&
       (!objective ||
-        !turn.text.includes(objective) ||
-        /不要|不得|禁止|不能|仅限|不允许|先别|只读/.test(turn.text.replace(objective, '')))
+        !(fromTask ? turn.text.includes(objective) : exactObjective(turn.text, objective)) ||
+        /不要|不得|禁止|不能|仅限|不允许|别|勿|无需|不必|只读|不准|不许|不用|先不|暂不/.test(
+          turn.text.replace(objective, ''),
+        ))
     )
       throw Error('目标内容必须来自本轮用户原话')
+    const effective = action === 'resume' ? seen.goal?.objective : objective
     if (
-      objective &&
-      ((settings.mode === 'assistant' && sensitive.test(objective)) ||
-        (turn.text.includes('只读') && !objective.includes('只读')))
+      effective &&
+      ((settings.mode === 'assistant' && sensitive.test(effective)) ||
+        (turn.text.includes('只读') && !effective.includes('只读')))
     )
       throw Error('请在原生目标中完整核对限制和敏感操作')
+    if (!fromTask) {
+      const instruction = goalInstruction(turn.text, action)
+      // Include inaccessible names when detecting a mismatch, never in the response.
+      const all = await this.transport.list()
+      check()
+      const named = all.workspaces.filter(
+        (w) => (w.name && instruction.includes(w.name)) || instruction.includes(w.id),
+      )
+      const projects =
+        named.length || settings.mode === 'unrestricted' ? named : workspaces.filter((w) => w.deliver)
+      const sessions = all.sessions.filter(
+        (s) => !s.assistant && (!named.length || s.workspaceId === row.workspaceId),
+      )
+      const mentioned = sessions.filter(
+        (s) => (s.title && instruction.includes(s.title)) || instruction.includes(s.id),
+      )
+      const candidates =
+        mentioned.length || settings.mode === 'unrestricted'
+          ? mentioned
+          : sessions.filter((s) => s.workspaceId === row.workspaceId)
+      if (projects.some((w) => w.id !== row.workspaceId) || candidates.some((s) => s.id !== sessionId))
+        throw Error('目标不唯一或与原话不符，请先澄清目标工作区和会话')
+      if (turn.consumed) throw Error('本轮已处理，请勿重复操作')
+    }
     if (action === 'create' && seen.goal && seen.goal.phase !== 'complete')
       throw Error('当前目标尚未结束，不可覆盖')
-    const lock = JSON.stringify([row.workspaceId, settings.parallelSessions ? sessionId : ''])
+    const { lock, busy, active } = this.dispatchScope(row.workspaceId, sessionId)
     if (this.dispatching.has(lock)) throw Error('该工作区正在投递，未更改原生目标')
     this.dispatching.add(lock)
     try {
       if (action === 'create' || action === 'resume') {
-        const overlaps = (target: string) => !settings.parallelSessions || target === sessionId
-        if (
-          rows.some((s) => s.workspaceId === row.workspaceId && s.busy && overlaps(s.id)) ||
-          (await this.tasks()).some(
-            (t) =>
-              t.workspaceId === row.workspaceId && overlaps(t.sessionId) && !t.ended && !finished(t.status),
-          )
-        )
+        if (rows.some(busy) || (await this.tasks()).some(active))
           throw Error('目标范围内仍有执行中或送达待核对的任务，未启动原生目标')
         check()
         if (turn.consumed && !fromTask) throw Error('本轮已处理，请勿重复操作')
@@ -822,7 +862,7 @@ export class Assistant {
         )
       const key = prior?.id ?? randomUUID()
       const now = Date.now()
-      const minutes = settings.followUp?.minutes ?? 60
+      const minutes = settings.followUp?.minutes ?? followDefaults.minutes
       const deadline =
         action === 'edit' && prior?.goal ? prior.goal.deadline : minutes ? now + minutes * 60000 : undefined
       const tracked = { id: goal.id, revision: goal.revision, deadline }
@@ -841,7 +881,17 @@ export class Assistant {
           ...goalProgress(tracked, goal),
         })
       } catch (cause) {
-        throw Error('原生目标已更改，但登记跟踪失败。请直接查看目标会话，不要重发。', { cause })
+        // The host may already be executing. Remove automatic continuation only
+        // for this exact activation, without interrupting any current input.
+        try {
+          const stopped = await this.transport.goal({ action: 'disarm', sessionId }, check, goal)
+          if (stopped?.activation !== 'disarmed') throw Error('未能核对续行状态')
+        } catch (disarmError) {
+          throw Error('目标登记失败，无法解除自动续行。请立即查看原生目标，不要重发。', {
+            cause: new AggregateError([cause, disarmError]),
+          })
+        }
+        throw Error('目标登记失败，已解除自动续行。本轮可能已开始，请核对目标会话，不要重发。', { cause })
       }
       return { executed: true, goal, taskId: key, deadline }
     } finally {
@@ -1192,11 +1242,25 @@ export class Assistant {
       }
     }
   }
+  isEvidenceRequest(sessionId: string, messageId: string, sender: string) {
+    for (const [, row] of this.store.entries()) {
+      if (
+        row.kind === 'task' &&
+        row.follow?.count &&
+        row.messageId === messageId &&
+        row.sessionId === sessionId &&
+        row.callerId === sender
+      )
+        return true
+    }
+    return false
+  }
+
   private async requestEvidence(task: Observed) {
     const { id, workspaceId, sessionId, messageId, callerId, follow, evidence } = task
     if (!follow || !evidence || this.submitting.has(id)) return
     const { settings, revision } = this.config()
-    const lock = JSON.stringify([workspaceId, settings.parallelSessions ? sessionId : ''])
+    const { lock, busy, active } = this.dispatchScope(workspaceId, sessionId)
     if (this.dispatching.has(lock)) return
     this.dispatching.add(lock)
     this.submitting.add(id)
@@ -1211,6 +1275,12 @@ export class Assistant {
         throw Error('补证条件已变化')
     }
     try {
+      check()
+      if (
+        (await this.directory()).sessions.some(busy) ||
+        (await this.tasks()).some((other) => other.id !== id && active(other))
+      )
+        throw Error('同一执行范围仍有忙碌会话或未结束任务')
       check()
       const current = this.store.get(id)
       if (
@@ -2313,7 +2383,7 @@ export class Assistant {
           config.settings.workspaces.some(
             (w) => w.id === draft.workspaceId && w.read && w.deliver && w.continuous,
           ) &&
-          !/(?:只|仅)(?:执行|交办|做|发|运行)?一次|单次|(?:不|别|关闭|取消)(?:要|用|开)?(?:持续|自动|跟进|追问|目标|goal)|[只仅]需?回复/i.test(
+          !/(?:只|仅)(?:执行|交办|做|发|跑|运行)?一[次遍]|单次|(?:不|别|关闭|取消|无需)(?:需要|要|用|开)?(?:持续|自动|跟进|追问|目标|goal)|[只仅]需?回复/i.test(
             raw,
           ) &&
           !shortReply.test(draft.body)
@@ -2459,9 +2529,7 @@ export class Assistant {
     )
       throw Error('授权或目标已变化，请重新提出')
     if (this.submitting.has(key)) throw Error('正在提交，请勿重复确认')
-    const parallel = this.config().settings.parallelSessions === true
-    const lock = JSON.stringify([workspaceId, parallel ? sessionId : ''])
-    const overlaps = (id: string) => !parallel || id === sessionId
+    const { lock, busy, active: isActive } = this.dispatchScope(workspaceId, sessionId)
     if (this.dispatching.has(lock)) {
       await this.removeDraft(key)
       throw Error('该工作区正在投递，本次冲突请求已作废，请先核对任务清单')
@@ -2514,17 +2582,10 @@ export class Assistant {
           '\n取得阶段结果或遇到阻塞时，首行用一句话说明进展。同一操作反复返回相同结果时停止重复并说明原因。结束时给出结论、未完成项，另起一行写「依据：」并附实际结果或可核对的产物。只在本会话回复，系统负责通知发起人。'
         : body
     try {
-      if (
-        track &&
-        (await this.directory()).sessions.some(
-          (s) => s.workspaceId === workspaceId && overlaps(s.id) && s.busy,
-        )
-      )
+      if (track && (await this.directory()).sessions.some(busy))
         throw Error('该工作区有普通会话正忙，请待其结束后再交办')
       const tasks = await this.tasks()
-      const active = tasks.find(
-        (t) => t.workspaceId === workspaceId && overlaps(t.sessionId) && !finished(t.status) && !t.ended,
-      )
+      const active = tasks.find(isActive)
       if (active) {
         if (slot) slot.blockedBy = active.id
         throw Error('工作区已有执行中或送达待核对的任务，未发送，请查看原任务 ' + active.id)

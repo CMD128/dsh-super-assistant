@@ -1,3 +1,4 @@
+import { followDefaults } from './follow-defaults.ts'
 // DSH provides the React instance and resolves browser plugins by their package name.
 import type * as React from 'react'
 import { css } from './styles.ts'
@@ -1587,7 +1588,7 @@ function factory(require: (id: 'react') => typeof React) {
         const initial = oldProject ? { ...saved, projects: undefined } : saved
         const value = edit?.settings ?? (fresh ? recommended(initial) : initial)
         const groups = value.groups ?? []
-        const limits = value.followUp ?? { minutes: 60, automatic: 10, questions: 3 }
+        const limits = value.followUp ?? followDefaults
         const frequency = value.briefing ?? { mode: 'manual' as const, day: 1, time: '09:00' }
         const project = value.projects
         const change = (patch: Partial<Settings>) => {

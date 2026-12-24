@@ -152,7 +152,9 @@ test('原生定时触发的普通轮次支持补充与中断', async () => {
   add('user/message', {
     id: 'change',
     source: { kind: 'schedule' },
-    content: [{ type: 'text', text: '[SCHEDULE CHANGE]\nA scheduled task involving this session was changed.' }],
+    content: [
+      { type: 'text', text: '[SCHEDULE CHANGE]\nA scheduled task involving this session was changed.' },
+    ],
   })
   assert.equal(await delivery.live('s'), undefined)
   add('user/message', {
@@ -179,5 +181,21 @@ test('定时任务同轮另有指令时不自动选目标，用户文字不能�
     add('user/message', { id: 'timed', source: { kind: 'schedule' } })
     add('user/message', { id: 'other', source: { kind }, content: [{ type: 'text', text }] })
     assert.equal(await delivery.live('s', 'timed'), undefined)
+  }
+})
+
+test('聊天暂停只在原轮已中断且未换轮时回报已停止', async () => {
+  for (const mode of ['aborted', 'completed', 'next', 'queued']) {
+    const { agent, add, begin, delivery, calls } = live()
+    const { ref } = await delivery.live('s')
+    agent.whenIdle = async () => {
+      add('turn/end', { reason: { kind: mode === 'completed' ? 'completed' : 'aborted' } })
+      agent.status = 'idle'
+      if (mode === 'next') begin('b')
+      if (mode === 'queued') agent.inbox.nextTurn.push({})
+    }
+    const res = await delivery.control(ref, 'stop', () => true, 'main')
+    assert.equal(res.state, mode === 'aborted' ? 'stopped' : 'requested', mode)
+    assert.equal(calls.length, 1)
   }
 })

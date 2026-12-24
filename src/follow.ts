@@ -1,6 +1,6 @@
+import { followDefaults } from './follow-defaults.ts'
 import { z } from 'zod'
 
-const defaults = { minutes: 60, automatic: 10, questions: 3 }
 export const followLimits = z.object({
   minutes: z.number().int().min(0).max(10080),
   automatic: z.number().int().min(0).max(1000),
@@ -18,7 +18,7 @@ type State = z.infer<typeof followState>
 export const noFollow =
   /(?:不要|别|不用|无需|禁止|不必|不准|不得|不需要|暂不|先不|不)(?:再|自动|继续)?(?:问|催|跟进|补证|追问|测试|验证)|只(?:需)?回复|仅回复|只发一次/
 export function startFollow(body: string, settings: { mode?: string; followUp?: Limits }): State | undefined {
-  const limits = settings.followUp ?? defaults
+  const limits = settings.followUp ?? followDefaults
   if (
     !limits.questions ||
     !settings.mode ||
@@ -29,7 +29,7 @@ export function startFollow(body: string, settings: { mode?: string; followUp?: 
     return
   return { count: 0, deadline: limits.minutes ? Date.now() + limits.minutes * 60000 : undefined }
 }
-export function stopReason(follow: State, detail: string, limits = defaults) {
+export function stopReason(follow: State, detail: string, limits = followDefaults) {
   if (follow.stopped) return follow.stopped
   if (follow.deadline && Date.now() >= follow.deadline) return '补证已到时限'
   if (follow.count >= limits.questions || (limits.automatic && follow.count >= limits.automatic))

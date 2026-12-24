@@ -155,11 +155,29 @@ Object.defineProperty(Service.prototype, '@deepseek-ai/dsh-typert-protocol/remot
 })
 
 // DSH captures tool definitions just after claiming input, before agent/pre-step.
-function bindScheduledMemory(ctx: any, app: Assistant) {
+function bindTurnTools(ctx: any, app: Assistant) {
+  const evidence = new WeakMap<object, { turn: number; release: () => void }>()
+  function clearEvidence(agent: object) {
+    evidence.get(agent)?.release()
+    evidence.delete(agent)
+  }
+  ctx.tools.guard(({ agent }: any) => {
+    if (evidence.has(agent)) return '补证仅可汇报已有结果，禁止调用工具'
+  })
   const claimed = new WeakMap<object, { turn: number; id?: string }>()
   ctx.on(
     'agent/inbox/claimed',
     ({ agent, message, turn }: any) => {
+      // Keep the restriction for the entire turn, including any queued steering input.
+      if (evidence.get(agent)?.turn !== turn) {
+        clearEvidence(agent)
+        if (
+          message.source.kind === 'agent-message' &&
+          app.isEvidenceRequest(agent.session.id, message.id, message.source.senderSessionId)
+        ) {
+          evidence.set(agent, { turn, release: agent.ctx.tools.restrict({ allow: [] }) })
+        }
+      }
       if (message.source.kind === 'schedule' && !isTurnInput(message)) return
       const single = claimed.get(agent)?.turn !== turn
       const scheduled =
@@ -175,7 +193,10 @@ function bindScheduledMemory(ctx: any, app: Assistant) {
   ctx.on(
     'agent/status',
     ({ agent, status }: any) => {
-      if (status === 'idle') claimed.delete(agent)
+      if (status === 'idle') {
+        claimed.delete(agent)
+        clearEvidence(agent)
+      }
     },
     { global: true },
   )
@@ -235,7 +256,7 @@ export async function apply(ctx: any) {
       .join('')
   })
   new Service(ctx, app)
-  bindScheduledMemory(ctx, app)
+  bindTurnTools(ctx, app)
   // Reconcile on the host even with no Web clients. Batch noisy tool events.
   ctx.effect(() => {
     let pending: ReturnType<typeof setTimeout> | undefined
