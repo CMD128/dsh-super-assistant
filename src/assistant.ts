@@ -3607,13 +3607,16 @@ export class Assistant {
           continue
         }
         let items = old.map((item) => ({ ...item }))
+        let through = prev?.through
         let dirty = !!prev?.dirty || changed
         if (changed) {
           try {
             const status = await this.transport.status(s.id)
             if (!current()) return
             const live = status.running ? await this.transport.live?.(s.id) : undefined
-            items = extract(s, status, old, now, live?.alert ? live.activity : undefined)
+            items = extract(s, status, old, now, live?.alert ? live.activity : undefined, through)
+            const last = status.instructions.at(-1)
+            if (last && (through === undefined || last.seq > through)) through = last.seq
             if (
               live?.alert &&
               current() &&
@@ -3627,6 +3630,7 @@ export class Assistant {
               workspaceId: s.workspaceId,
               sessionId: s.id,
               version,
+              through,
               dirty: true,
               unavailable: true,
             })
@@ -3636,10 +3640,10 @@ export class Assistant {
         }
         if (!this.transport.contains(s.workspaceId, s.id)) continue
         const freshIssue = items.some(
-          (i) => urgent(i) && eligible(i, p, now) && !old.some((o) => o.id === i.id),
+          (i) => urgent(i) && eligible(i, p, now) && !old.some((o) => o.id === i.id && o.at === i.at),
         )
         if (full || (dirty && (regular || freshIssue))) {
-          batch.push(...items.filter((i) => !i.paused && !i.muted && (i.until ?? 0) <= now))
+          batch.push(...items.filter((i) => !i.paused && !i.shelved && !i.muted && (i.until ?? 0) <= now))
           dirty = false
         }
         for (const item of items) {
@@ -3661,7 +3665,7 @@ export class Assistant {
           delete item.until
         }
         next.items.push(...items)
-        next.scans.push({ sessionId: s.id, workspaceId: s.workspaceId, version, dirty })
+        next.scans.push({ sessionId: s.id, workspaceId: s.workspaceId, version, through, dirty })
       }
       if (!activeRows()) return
       if (batch.length) {

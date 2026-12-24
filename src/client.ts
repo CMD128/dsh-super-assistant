@@ -1014,7 +1014,11 @@ function factory(require: (id: 'react') => typeof React) {
                   h('summary', null, '查看依据'),
                   h('small', null, '用户原话摘录 · 记录序号 ', item.seq),
                   h('p', null, item.source),
-                  item.dayOnly && h('small', null, '未识别到具体时刻，按主机时区当天结束前估算。'),
+                  item.revision && h('small', null, '最近改期 · 记录序号 ', item.revision.seq),
+                  item.revision && h('p', null, item.revision.source),
+                  item.weekOnly
+                    ? h('small', null, '只约定了周次，未指定截止日期。')
+                    : item.dayOnly && h('small', null, '未识别到具体时刻，按主机时区当天结束前估算。'),
                 ),
               h(
                 'div',
@@ -1028,6 +1032,7 @@ function factory(require: (id: 'react') => typeof React) {
                     timeStyle: item.dayOnly ? undefined : 'short',
                     timeZone: state.timeZone,
                   }),
+                  item.weekOnly && ' 开始的一周',
                 ),
                 h(
                   'div',

@@ -4699,3 +4699,187 @@ test('巡查不因重名、外部指令或截断消息撤下计划，能撤下�
     assert.equal(app.reminders(today).length, kind === 'duplicate' ? 2 : kind === 'direct' ? 0 : 1, kind)
   }
 })
+
+test('巡查改期保留计划身份和两次原话，窗口滚动、重启后仍采用更正时间', async () => {
+  const { app, open, status, calls } = patrolHost()
+  const text = '明早八点半前提交海蓝样稿'
+  status.instructions = [{ text, seq: 1, time: today }]
+  await app.patrol(new Date(today))
+  const [initial] = app.reminders(today)
+  const update = '海蓝样稿改到下周一下午三点半'
+  status.instructions = [{ text: update, seq: 9, time: today }]
+  await app.patrol(new Date(today), true)
+  assert.deepEqual(app.reminders(today), [])
+  const [fact] = JSON.parse(calls.at(-1).facts).facts
+  assert.equal(fact.at, '2026-12-28 周一 15:30')
+  assert.equal(fact.revision, update)
+  status.instructions = [{ text: '聊点别的', seq: 16, time: today + day }]
+  const next = open()
+  await next.patrol(new Date(today + 4 * day), true)
+  const [item] = next.reminders(today + 4 * day)
+  assert.equal(item.id, initial.id)
+  assert.equal(item.source, text)
+  assert.deepEqual(item.revision, { seq: 9, source: update })
+  assert.equal(item.at, new Date(2026, 11, 28, 15, 30).getTime())
+})
+
+test('巡查只搁置点名的计划，跨轮保持，恢复和报告完成不影响同会话另一项', async () => {
+  const { app, open, status } = patrolHost()
+  status.instructions = [
+    { text: '明早八点前提交海蓝样稿', seq: 1, time: today },
+    { text: '明早九点前提交月白清单', seq: 2, time: today },
+    { text: '海蓝样稿先搁置', seq: 3, time: today },
+  ]
+  await app.patrol(new Date(today))
+  assert.deepEqual(app.reminders(today).map((i) => i.seq), [2])
+  const next = open()
+  for (const [seq, text, expected] of [
+    [5, '说点别的', [2]],
+    [6, '恢复海蓝样稿计划', [1, 2]],
+    [7, '海蓝样稿已经做完了', [2]],
+    [8, '先搁置', []],
+    [9, '继续跟进月白清单', [2]],
+    [10, '已经做完了', []],
+  ]) {
+    status.instructions = [{ text, seq, time: today }]
+    await next.patrol(new Date(today), true)
+    assert.deepEqual(next.reminders(today).map((i) => i.seq).sort(), expected, text)
+  }
+})
+
+test('巡查不会重放之前有歧义的完成指令，也不从窗口中重新生成已完成计划', async () => {
+  const { app, open, status } = patrolHost()
+  status.instructions = [
+    { text: '明早八点前提交海蓝样稿', seq: 1, time: today },
+    { text: '明早八点前提交月白清单', seq: 2, time: today },
+    { text: '已经做完了', seq: 3, time: today },
+    { text: '海蓝样稿已完成', seq: 4, time: today },
+  ]
+  await app.patrol(new Date(today))
+  assert.deepEqual(app.reminders(today).map((i) => i.seq), [2])
+  const next = open()
+  for (let i = 0; i < 3; i++) {
+    await next.patrol(new Date(today), true)
+    assert.deepEqual(next.reminders(today).map((item) => item.seq), [2])
+    status.instructions.shift()
+  }
+})
+
+test('巡查跨轮更正按更正当天解读日期，只改钟点时沿用原计划日期', async () => {
+  const { app, status, calls } = patrolHost()
+  status.instructions = [{ text: '明早八点前提交样稿', seq: 1, time: today }]
+  await app.patrol(new Date(today))
+  for (const [seq, text, expected] of [
+    [2, '刚才说错了，是后天下午三点', '2026-12-27 周日 15:00'],
+    [3, '刚才说错了，改成下午四点半', '2026-12-27 周日 16:30'],
+    [4, '样稿改到明天', '2026-12-26 周六'],
+  ]) {
+    status.instructions.push({ seq, text, time: today + day })
+    await app.patrol(new Date(today + day), true)
+    const { facts } = JSON.parse(calls.at(-1).facts)
+    assert.equal(facts.length, 1)
+    assert.equal(facts[0].at, expected, text)
+  }
+})
+
+test('巡查改到下周只在下周开始后出现，不编造截止日或具体钟点', async () => {
+  const { app, status, calls } = patrolHost()
+  status.instructions = [
+    { text: '我计划整理笔记', seq: 1, time: today - 7 * day },
+    { text: '改到下周', seq: 2, time: today },
+  ]
+  await app.patrol(new Date(today))
+  const monday = new Date(2026, 11, 28).getTime()
+  assert.deepEqual(app.reminders(monday - 1), [])
+  const [item] = app.reminders(monday)
+  assert.equal(item.weekOnly, true)
+  assert.equal(JSON.parse(calls[0].facts).facts[0].at, '2026-12-28 周一开始的一周')
+})
+
+test('巡查忽略引用、假设、疑问、外部、截断、无效时间及同名更正，不能新增或撤下提醒', async () => {
+  for (const update of [
+    { text: '海蓝样稿改到下周一吗？' }, { text: '> 海蓝样稿已完成\n\n现在呢' },
+    { text: '如果海蓝样稿做完了' }, { text: '海蓝样稿先搁置', clipped: true },
+    { text: '海蓝样稿先搁置', external: true }, { text: '刚才说错了' },
+    { text: '海蓝样稿改到 2 月 30 日' }, { text: '海蓝样稿改到明天或后天' },
+    { text: '样稿改到下周一' }, { text: '先搁置' }, { text: '海蓝样稿还没有做完了' },
+    { text: '海蓝样稿改到明天还是后天？' }, { text: '海蓝样稿改到明天可以吗' },
+  ]) {
+    const { app, status } = patrolHost()
+    status.instructions = [
+      { text: '明早八点前提交海蓝样稿', seq: 1, time: today },
+      { text: '明早八点半前提交月白样稿', seq: 2, time: today },
+      { seq: 3, time: today, ...update },
+    ]
+    await app.patrol(new Date(today))
+    assert.deepEqual(app.reminders(today).map((i) => [i.seq, i.revision]), [[1, undefined], [2, undefined]], update.text)
+  }
+})
+
+test('巡查跨轮改期保留静音和延后，时间未变不重复通知，改期内容不能夹带额外操作', async () => {
+  const { app, status, rows, calls } = patrolHost()
+  status.instructions = ['甲稿', '乙稿', '丙稿'].map((name, i) => ({
+    seq: i + 1, text: '明早八点前提交' + name, time: today,
+  }))
+  await app.patrol(new Date(today))
+  const [a, b, c] = app.reminders(today)
+  await app.reminder({ id: a.id, action: 'mute' }, today)
+  await app.reminder({ id: b.id, action: 'snooze' }, today)
+  status.instructions = ['把甲稿改到明早九点', '乙稿改到明早七点', '丙稿改到明早八点', '丙稿改到明天，顺便开会'].map(
+    (text, i) => ({ seq: i + 4, text, time: today + 1000 }),
+  )
+  await app.patrol(new Date(today + 1000), true)
+  const items = rows.get('patrol').items
+  assert.equal(items.length, 3)
+  assert(items.find((i) => i.id === a.id).muted)
+  assert.equal(items.find((i) => i.id === a.id).at, today + day)
+  assert.equal(items.find((i) => i.id === b.id).until, today + day)
+  assert.equal(items.find((i) => i.id === b.id).at, today + day - 2 * 3600000)
+  assert.equal(items.find((i) => i.id === c.id).notified, today)
+  assert.equal(JSON.parse(calls.at(-1).facts).facts.length, 1)
+})
+
+test('巡查只更正原会话，增量改期进入提前窗口可通知，其他会话的同名原话保持不变', async () => {
+  const { app, transport, status, calls } = patrolHost({ ...patrolSettings, patrol: { ...patrol, exclude: [] } })
+  const original = { seq: 1, text: '下周一下午三点前提交样稿', time: today }
+  let update
+  transport.list = async () => ({
+    ...directory,
+    sessions: directory.sessions.map((s) => ({ ...s, updatedAt: s.id === 'a' && update ? update.time : today })),
+  })
+  transport.status = async (id) => ({
+    ...status, instructions: id === 'a' && update ? [original, update] : [original],
+  })
+  await app.patrol(new Date(today))
+  assert.deepEqual(app.reminders(today), [])
+  update = { seq: 2, text: '样稿改到明早七点', time: today + 60000 }
+  await app.patrol(new Date(update.time))
+  assert.deepEqual(app.reminders(update.time, true).map((i) => i.sessionId), ['a'])
+  assert.equal(JSON.parse(calls.at(-1).facts).facts.length, 1)
+  update = { seq: 3, text: '样稿已经完成', time: today + 120000 }
+  await app.patrol(new Date(update.time))
+  assert.deepEqual(app.reminders(today + 5 * day).map((i) => i.sessionId).sort(), ['b', 'main'])
+  assert.equal(calls.length, 2)
+})
+
+test('巡查在模型不可用时照常更正，搁置和完成不再把旧计划交给模型', async () => {
+  const { open, status } = patrolHost()
+  let attempts = 0
+  const app = open(undefined, async () => {
+    attempts++
+    throw Error('离线')
+  })
+  status.instructions = [
+    { seq: 1, text: '明早八点前提交样稿', time: today },
+    { seq: 2, text: '改到今天下午三点', time: today },
+  ]
+  await app.patrol(new Date(today))
+  const [item] = app.reminders(today)
+  assert.match(item.summary, /已更正为 2026-12-24 周四 15:00/)
+  for (const [seq, text] of [[3, '先搁置'], [4, '已经做完了'], [5, '恢复提醒']]) {
+    status.instructions = [{ seq, text, time: today }]
+    await app.patrol(new Date(today), true)
+    assert.deepEqual(app.reminders(today), [])
+  }
+  assert.equal(attempts, 1)
+})
