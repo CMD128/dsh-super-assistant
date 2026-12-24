@@ -1,7 +1,8 @@
 {
   "name": "dsh-gw-assistant",
-  "version": "0.8.0-alpha.6",
+  "version": "0.8.0-alpha.6.1",
   "description": "DSH 私人助理，带 Markdown 记忆、工作区交办与任务跟踪",
+  "icon": "assets/icon.png",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {
@@ -11,6 +12,7 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "assets/icon.png",
     "lib/*.js",
     "cordis.patch.yml",
     "USAGE.md",

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <title>DSH Super Assistant</title>
+  <defs>
+    <linearGradient id="ink" x1="18" y1="4" x2="216" y2="248" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#466cff"/><stop offset=".63" stop-color="#293fc9"/><stop offset="1" stop-color="#202583"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="60" fill="url(#ink)"/>
+  <path d="M143 53H96C63 53 44 74 44 105v20c0 22 9 38 26 47v37l43-28h42c31 0 50-21 50-51v-9" stroke="white" stroke-width="18" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="m89 116 24 24 44-45" stroke="#93ffea" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M196 24c5 27 11 35 37 41-26 6-32 14-37 41-6-27-12-35-38-41 26-6 32-14 38-41Z" fill="#93ffea"/>
+</svg>
