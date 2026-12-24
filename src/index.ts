@@ -264,22 +264,26 @@ export async function apply(ctx: any) {
     let schedulesChanged = true
     const sync = () => {
       if (pending) return
-      pending = setTimeout(() => {
-        pending = undefined
-        const checkPlans = schedulesChanged
-        schedulesChanged = false
-        if (checkPlans || app.watching())
-          void app
-            .supervise(checkPlans)
-            .then(() => {
-              clearTimeout(dueTimer)
-              const next = app.nextReportTime()
-              if (Number.isFinite(next)) dueTimer = setTimeout(sync, Math.max(0, next - Date.now()))
-            })
-            .catch((e) => {
-              ctx.logger.warn('助理任务同步失败', e)
-            })
-      }, 350)
+      // A session event inherits its agent. DSH treats a pause issued by that
+      // same agent as a model decision and leaves the live turn running.
+      pending = ctx.agents.withoutInitiator(() =>
+        setTimeout(() => {
+          pending = undefined
+          const checkPlans = schedulesChanged
+          schedulesChanged = false
+          if (checkPlans || app.watching())
+            void app
+              .supervise(checkPlans)
+              .then(() => {
+                clearTimeout(dueTimer)
+                const next = app.nextReportTime()
+                if (Number.isFinite(next)) dueTimer = setTimeout(sync, Math.max(0, next - Date.now()))
+              })
+              .catch((e) => {
+                ctx.logger.warn('助理任务同步失败', e)
+              })
+        }, 350),
+      )
     }
     const offSchedule = ctx.on(
       'schedule/changed',

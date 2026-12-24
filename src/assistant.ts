@@ -1,5 +1,15 @@
 import { followDefaults } from './follow-defaults.ts'
-import { noFollow, followLimits, followState, startFollow, stopReason, evidenceQuestion } from './follow.ts'
+import {
+  readBudget,
+  taskBudget,
+  questionLimit,
+  noFollow,
+  followLimits,
+  followState,
+  startFollow,
+  stopReason,
+  evidenceQuestion,
+} from './follow.ts'
 import {
   exactObjective,
   goalInstruction,
@@ -113,6 +123,7 @@ export const recordSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('deliveryDraft'),
     draft: deliveryProposal.extend({
+      budget: taskBudget.optional(),
       noFollow: z.literal(true).optional(),
       images: z.array(imageSchema).optional(),
       id,
@@ -143,6 +154,7 @@ export const recordSchema = z.discriminatedUnion('kind', [
     sessionId: z.string(),
     messageId: z.string(),
     goal: goalTracking.optional(),
+    waitingSince: z.number().optional(),
     follow: followState.optional(),
     title: id,
     status: id,
@@ -186,6 +198,8 @@ type Transport = Partial<Pick<Delivery, 'scheduler'>> &
   Pick<
     Delivery,
     | 'goal'
+    | 'goalWait'
+    | 'goalStall'
     | 'afterStop'
     | 'live'
     | 'control'
@@ -243,6 +257,7 @@ type Draft = (
   target: string
   body: string
   images?: ImageRef[]
+  budget?: z.infer<typeof taskBudget>
   noFollow?: true
   reportMode?: Task['reportMode']
   edit?: PlanEdit
@@ -784,22 +799,23 @@ export class Assistant {
     if (!workspaces.find((w) => w.id === row.workspaceId)?.deliver) throw Error('更改目标需要允许管理')
     const seen = turn.goals?.get(sessionId)
     if (!seen || seen.configRevision !== revision) throw Error('请先在本轮查询目标，核对版本和授权')
+    const { budget, instruction: command } = readBudget(turn.text)
     if (turn.consumed && !fromTask) throw Error('本轮已处理，请勿重复操作')
     if (
       fromTask
         ? !workspaces.find((w) => w.id === row.workspaceId)?.continuous
-        : !explicitGoal(turn.text, action) ||
-          controlQuestion.test(goalInstruction(turn.text, action)) ||
-          /[?？]$/.test(turn.text.trim())
+        : !explicitGoal(command, action) ||
+          controlQuestion.test(goalInstruction(command, action)) ||
+          /[?？]$/.test(command.trim())
     )
       throw Error('请明确要求操作原生目标，咨询或否定不执行')
     if (!settings.mode || settings.mode === 'confirm') throw Error('确认模式请在目标会话中使用 /goal 操作')
     if (
       (action === 'create' || action === 'edit') &&
       (!objective ||
-        !(fromTask ? turn.text.includes(objective) : exactObjective(turn.text, objective)) ||
+        !(fromTask ? command.includes(objective) : exactObjective(command, objective)) ||
         /不要|不得|禁止|不能|仅限|不允许|别|勿|无需|不必|只读|不准|不许|不用|先不|暂不/.test(
-          turn.text.replace(objective, ''),
+          command.replace(objective, ''),
         ))
     )
       throw Error('目标内容必须来自本轮用户原话')
@@ -807,11 +823,11 @@ export class Assistant {
     if (
       effective &&
       ((settings.mode === 'assistant' && sensitive.test(effective)) ||
-        (turn.text.includes('只读') && !effective.includes('只读')))
+        (command.includes('只读') && !effective.includes('只读')))
     )
       throw Error('请在原生目标中完整核对限制和敏感操作')
     if (!fromTask) {
-      const instruction = goalInstruction(turn.text, action)
+      const instruction = goalInstruction(command, action)
       // Include inaccessible names when detecting a mismatch, never in the response.
       const all = await this.transport.list()
       check()
@@ -834,6 +850,11 @@ export class Assistant {
         throw Error('目标不唯一或与原话不符，请先澄清目标工作区和会话')
       if (turn.consumed) throw Error('本轮已处理，请勿重复操作')
     }
+    if (
+      budget &&
+      (budget.automatic !== undefined || (action !== 'create' && !(action === 'resume' && !budget.rounds)))
+    )
+      throw Error('目标预算只支持创建时指定分钟和原生轮数，恢复时只可指定分钟。')
     if (action === 'create' && seen.goal && seen.goal.phase !== 'complete')
       throw Error('当前目标尚未结束，不可覆盖')
     const { lock, busy, active } = this.dispatchScope(row.workspaceId, sessionId)
@@ -847,7 +868,7 @@ export class Assistant {
         if (turn.consumed && !fromTask) throw Error('本轮已处理，请勿重复操作')
       }
       turn.consumed = true
-      const goal = await this.transport.goal(request, check, seen.goal)
+      const goal = await this.transport.goal({ ...request, maxGoalRounds: budget?.rounds }, check, seen.goal)
       if (!goal) throw Error('原生目标操作后缺少回执，请先核对会话')
       if (goal.phase !== 'active' || goal.activation !== 'armed') return { executed: true, goal }
       const prior = Array.from(this.store.entries())
@@ -862,7 +883,7 @@ export class Assistant {
         )
       const key = prior?.id ?? randomUUID()
       const now = Date.now()
-      const minutes = settings.followUp?.minutes ?? followDefaults.minutes
+      const minutes = budget?.minutes ?? settings.followUp?.minutes ?? followDefaults.minutes
       const deadline =
         action === 'edit' && prior?.goal ? prior.goal.deadline : minutes ? now + minutes * 60000 : undefined
       const tracked = { id: goal.id, revision: goal.revision, deadline }
@@ -1198,12 +1219,12 @@ export class Assistant {
     await this.superviseTasks()
   }
   private expiring = new Set<string>()
-  private async expireGoals() {
+  private async superviseGoals() {
     for (const [, t] of this.store.entries()) {
       if (
         t.kind !== 'task' ||
-        !t.goal?.deadline ||
-        t.goal.deadline > Date.now() ||
+        !t.goal ||
+        t.goal.pauseReason ||
         t.goal.budgetPaused ||
         finished(t.status) ||
         t.ended ||
@@ -1217,6 +1238,9 @@ export class Assistant {
       if (!permitted()) continue
       this.expiring.add(t.id)
       try {
+        const expired = tracked.deadline !== undefined && tracked.deadline <= Date.now()
+        const stalled = expired ? undefined : await this.transport.goalStall(t.sessionId, tracked)
+        if (!expired && !stalled) continue
         const result = await this.transport.goal(
           { sessionId: t.sessionId, action: 'pause' },
           () => {
@@ -1226,17 +1250,18 @@ export class Assistant {
             id: tracked.id,
             revision: tracked.revision,
             activation: 'armed',
+            cursor: stalled?.cursor,
           },
           true,
         )
         if (result)
           await this.changeTask(t.id, (current) =>
-            current.goal?.revision === tracked.revision
-              ? { ...current, goal: { ...tracked, budgetPaused: true } }
+            current.goal?.id === tracked.id && current.goal.revision === tracked.revision
+              ? { ...current, goal: { ...tracked, budgetPaused: expired, pauseReason: stalled?.reason } }
               : current,
           )
       } catch (error) {
-        console.warn('未能处理到期目标', t.id, error)
+        console.warn('未能检查或暂停原生目标', t.id, error)
       } finally {
         this.expiring.delete(t.id)
       }
@@ -1351,7 +1376,7 @@ export class Assistant {
   }
 
   private async superviseTasks() {
-    await this.expireGoals()
+    await this.superviseGoals()
     let tasks = await this.tasks()
     const missing = tasks.filter((t) => t.evidence)
     for (const task of missing) await this.requestEvidence(task)
@@ -2058,6 +2083,9 @@ export class Assistant {
     )
       return this.proposeEdit(callerId, input, turn)
     const request = proposal.parse(input)
+    const { budget, instruction: ownerInstruction } = readBudget(turn?.text ?? '')
+    if (budget && (request.kind !== 'task' || budget.rounds))
+      throw Error('普通交办预算只适用于跟踪任务，可指定分钟和自动交办次数。设置原生轮数请明确要求创建目标。')
     // Only direct deliveries may share a user turn. Controls, schedules and writes stay exclusive.
     const batch =
       turn &&
@@ -2089,6 +2117,7 @@ export class Assistant {
       revision: config.revision,
       ...((request.kind === 'task' || request.kind === 'project') && turn
         ? {
+            budget,
             reportMode: preference(turn.text),
             ...(noFollow.test(turn.text) ? { noFollow: true as const } : {}),
           }
@@ -2308,7 +2337,7 @@ export class Assistant {
         return { ...result, taskId: current.id }
       }
     }
-    const raw = turn?.text.trim() ?? ''
+    const raw = ownerInstruction.trim()
     const instruction = draft.reportMode === 'board' ? withoutQuietRequest(raw) : raw
     const delegated = unrestricted && !needsReview && allowsDelegation(draft, instruction)
     if (
@@ -2380,6 +2409,7 @@ export class Assistant {
           draft.sessionId &&
           !draft.images?.length &&
           !replacedId &&
+          budget?.automatic === undefined &&
           config.settings.workspaces.some(
             (w) => w.id === draft.workspaceId && w.read && w.deliver && w.continuous,
           ) &&
@@ -2557,7 +2587,7 @@ export class Assistant {
                 ? '附件任务'
                 : draft.title,
           previousTaskId,
-          follow: draft.noFollow ? undefined : startFollow(body, this.config().settings),
+          follow: draft.noFollow ? undefined : startFollow(body, this.config().settings, draft.budget),
           brief: draft.brief?.trim().slice(0, 120),
           reportMode: mode,
           aiPending: mode === 'card' && this.config().settings.autoSummary === true,
@@ -2731,18 +2761,32 @@ export class Assistant {
         const current = await this.transport.goal({ sessionId: row.sessionId, action: 'get' }, () => {
           if (!this.canAccess(row, true)) throw Error('目标授权已变化')
         })
+        const progress = goalProgress(row.goal, current)
+        // DSH disarms on agent/error before the watcher can see the failure.
+        if (current?.phase === 'active' && current.activation === 'disarmed' && !row.goal.budgetPaused) {
+          const stall = await this.transport.goalStall(row.sessionId, row.goal, 'disarmed')
+          if (stall) progress.detail = stall.reason + progress.detail
+        }
+        const pending =
+          current && progress.status === 'running'
+            ? await this.transport.goalWait(row.sessionId, current)
+            : undefined
         result = {
+          waiting: undefined,
           missingEvidence: undefined,
           progress: undefined,
           answered: undefined,
           ended: undefined,
-          ...goalProgress(row.goal, current),
+          ...(pending ?? progress),
         }
       } else result = await this.transport.inspect(row.sessionId, row.messageId, readProgress)
     } catch {
       return { ...row, syncError: '无法读取目标会话，显示上次状态。请稍后刷新。' }
     }
-    const { progress, missingEvidence, ...update } = result
+    const { progress, missingEvidence, waiting, ...update } = result
+    const waitingSince = waiting
+      ? ((row.detail === update.detail ? row.waitingSince : undefined) ?? Date.now())
+      : undefined
     if (this.config().revision !== revision || !this.transport.contains(row.workspaceId, row.sessionId))
       return row
     if (row.follow && missingEvidence && update.answered && update.ended && this.canFollow(row)) {
@@ -2765,6 +2809,7 @@ export class Assistant {
     const repeat = live?.alert ? live.repeatStart : undefined
     let task = row
     if (
+      row.waitingSince !== waitingSince ||
       row.detail !== update.detail ||
       row.status !== update.status ||
       row.repeat !== repeat ||
@@ -2778,6 +2823,7 @@ export class Assistant {
           current.goal?.revision !== row.goal?.revision ||
           this.expiring.has(row.id) ||
           current.goal?.budgetPaused !== row.goal?.budgetPaused ||
+          current.goal?.pauseReason !== row.goal?.pauseReason ||
           this.config().revision !== revision ||
           !this.transport.contains(row.workspaceId, row.sessionId)
         )
@@ -2824,6 +2870,7 @@ export class Assistant {
         return {
           ...current,
           ...update,
+          waitingSince,
           answered: update.answered,
           ended: update.ended,
           chatPending: Boolean(
@@ -2855,7 +2902,13 @@ export class Assistant {
         }
       })
     }
-    return { ...task, live, ...(progress ? { detail: progress } : {}) }
+    // Elapsed time changes the display only. Do not create a new receipt or wake the caller again.
+    const longWait = task.waitingSince !== undefined && Date.now() - task.waitingSince >= 15 * 60000
+    return {
+      ...task,
+      live,
+      detail: longWait ? task.detail + '，已等待至少 15 分钟。请在目标会话处理。' : progress || task.detail,
+    }
   }
   async tasks() {
     const result: Observed[] = []
@@ -3246,6 +3299,7 @@ export class Assistant {
       revision,
       tasks: tasks.map((t) => ({
         ...t,
+        questionLimit: t.follow ? questionLimit(t.follow, settings.followUp) : undefined,
         summary: t.syncError ?? summary(t),
         canHide: finished(t.status),
         reportProgress: reportProgress(t),

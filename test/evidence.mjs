@@ -24,7 +24,7 @@ export async function evidence({ workspace, create, rpc, ask, model, snapshot, u
   )
   assert.deepEqual((await snapshot()).settings.followUp, { questions: 3, minutes: 15, automatic: 1 })
   const body = '核实校样并给出验证依据'
-  const marker = '交办' + body + '，这次只做一次'
+  const marker = '【预算 5分钟 自动交办1次】交办' + body + '，这次只做一次'
   model.commands.unshift({
     marker,
     tool: 'assistant_draft',
@@ -37,6 +37,17 @@ export async function evidence({ workspace, create, rpc, ask, model, snapshot, u
     '缺少验证依据后获得补证',
   )
   assert.equal(task.follow.count, 1)
+  assert.equal(task.questionLimit, 1)
+  assert(Math.abs(task.follow.deadline - Date.now() - 300000) < 30000)
+  await page.locator('.gw-nav').getByText('任务', { exact: true }).click()
+  const budget = page.locator('.gw-task').getByText('补问 1/1 次 · 截止', { exact: false }).first()
+  await budget.waitFor({ timeout: 7000 })
+  const viewport = page.viewportSize()
+  for (const width of [360, 412]) {
+    await page.setViewportSize({ width, height: 820 })
+    assert(await budget.evaluate((el) => el.scrollWidth <= el.clientWidth), '小屏完整显示补问次数和时限')
+  }
+  await page.setViewportSize(viewport)
   assert.match(task.detail, /7 项测试通过/)
   assert.match(task.detail, /校样已完成/)
   assert.equal((await snapshot()).tasks.filter((t) => t.callerId === main).length, 1)

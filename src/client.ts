@@ -88,7 +88,8 @@ type Snapshot = {
   }[]
   tasks: {
     goal?: { deadline?: number }
-    follow?: { count: number }
+    follow?: { count: number; deadline?: number }
+    questionLimit?: number
     id: string
     workspaceId: string
     sessionId: string
@@ -1196,6 +1197,8 @@ function factory(require: (id: 'react') => typeof React) {
           const workspace = snap.workspaces.find((w) => w.id === task.workspaceId)
           const time = new Date(task.updatedAt)
           const full = expanded === task.id
+          const until = task.goal?.deadline ?? task.follow?.deadline
+          const deadline = until && new Date(until)
           const showSession =
             !session || (session.title !== task.title && session.title !== (full ? task.brief : task.summary))
           return h(
@@ -1232,15 +1235,23 @@ function factory(require: (id: 'react') => typeof React) {
                 showSession && ' / ' + (session?.title ?? '会话不可用'),
               ),
               !full && task.summary !== task.title && h('span', { className: 'gw-summary' }, task.summary),
-              task.goal &&
+              (task.goal || task.follow) &&
                 h(
                   'span',
-                  { className: 'gw-place' },
-                  '原生 Goal',
-                  task.goal.deadline ? ' · 时限 ' + new Date(task.goal.deadline).toLocaleString() : '',
+                  { className: 'gw-place gw-budget' },
+                  task.follow ? '补问 ' + task.follow.count + '/' + task.questionLimit + ' 次' : '原生目标',
+                  deadline
+                    ? ' · 截止 ' +
+                        (full || deadline.toDateString() !== new Date(now).toDateString()
+                          ? deadline.toLocaleString('zh-CN', {
+                              month: 'numeric',
+                              day: 'numeric',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })
+                          : deadline.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }))
+                    : '',
                 ),
-              !!task.follow?.count &&
-                h('span', { className: 'gw-place' }, '已补问 ' + task.follow.count + ' 次'),
               task.reportProgress &&
                 h(
                   'span',
@@ -1723,6 +1734,11 @@ function factory(require: (id: 'react') => typeof React) {
                   'p',
                   null,
                   '明确要求验证却缺少依据时，助理可向原会话补问。没有新进展就停止。自动追问和目标续行会消耗模型额度。逐项确认模式下不自动追问。',
+                ),
+                h(
+                  'p',
+                  null,
+                  '单项设置可写在消息开头。普通交办用「【预算 15分钟 自动交办1次】」，创建原生目标用「【预算 15分钟 3轮】」。普通交办到期停止补问，原生目标到期暂停。',
                 ),
                 ...(
                   [

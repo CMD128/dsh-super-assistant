@@ -135,7 +135,7 @@ export const css = `
 .gw-assist .gw-task:not(.gw-expanded) .gw-summary { -webkit-line-clamp:3; font-weight:400 }
 .gw-assist .gw-place { font-size:12px; color:var(--gw-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap }
 .gw-assist .gw-expanded { grid-column:1 / -1 }
-.gw-assist .gw-expanded .gw-place { white-space:normal }
+.gw-assist .gw-expanded .gw-place, .gw-assist .gw-budget { white-space:normal }
 .gw-assist .gw-more { display:flex; gap:4px; align-items:center;margin-top:auto;color:var(--gw-muted);font-size:12px }
 .gw-assist button:where(:not(.gw-compose *)).gw-cardtext:hover .gw-more { color:var(--gw-accent) }
 .gw-assist .gw-cardfoot { border-top:1px solid var(--gw-line); gap:3px }

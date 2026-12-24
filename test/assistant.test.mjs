@@ -3032,7 +3032,7 @@ function goalFixture(options = {}) {
         phase: 'active',
         activation: 'armed',
         roundsStarted: 0,
-        maxGoalRounds: 256,
+        maxGoalRounds: spec.maxGoalRounds ?? 256,
       })
     },
     edit: (_, ref, spec) => {
@@ -3050,12 +3050,17 @@ function goalFixture(options = {}) {
   }
   const api = new Delivery({
     get: (n) => (n === 'goals' ? goals : undefined),
-    sessionController: { resolveAgent: async () => ({ agent }) },
+    sessionController: {
+      resolveAgent: async () => ({ agent }),
+      state: async () => ({ pendingInput: agent.pending ?? [] }),
+    },
     agents: { get: () => agent },
     agentPresets: { presetForSession: () => 'standard' },
     workingDirectory: { host: () => true },
   })
   transport.goal = api.goal.bind(api)
+  transport.goalStall = (...args) => api.goalStall(...args)
+  transport.goalWait = (...args) => api.goalWait(...args)
   const app = open()
   const run = async (text, action, objective) => {
     const turn = { text }
@@ -3447,4 +3452,235 @@ test('工作区默认目标也不能截掉否定词后激活', async () => {
     assert(!result.executed)
     assert.match(result.error ?? result.notice, /原话|限制|核对|确认/)
   }
+})
+
+test('本次目标的时间和原生轮数仅取自本轮前缀，编辑不会重置时限', async () => {
+  const { app, run, goals } = goalFixture()
+  const now = Date.now()
+  const ref = await run('【预算：15分钟，3轮】创建目标：校对文档', 'create', '校对文档')
+  assert.equal(goals.get().maxGoalRounds, 3)
+  assert(ref.deadline >= now + 900000 && ref.deadline <= Date.now() + 900000)
+  await run('修改目标为校对第二版', 'edit', '校对第二版')
+  assert.equal((await app.tasks())[0].goal.deadline, ref.deadline)
+  const second = goalFixture()
+  const body = '解释【预算 1分钟 3轮】的用法'
+  await second.run('创建目标：' + body, 'create', body)
+  assert.equal(second.goals.get().maxGoalRounds, 256)
+})
+test('预算格式、类型或范围不符时不激活目标，也不接受模型自填轮数', async () => {
+  const { app, run, changes } = goalFixture()
+  for (const prefix of [
+    '【预算 0轮】',
+    '【预算 10081分钟】',
+    '【预算 自动交办2次】',
+    '【预算 明天】',
+    '【预算 2轮】【预算 1轮】',
+  ]) {
+    await assert.rejects(run(prefix + '创建目标：校对文档', 'create', '校对文档'), /预算/)
+  }
+  await assert.rejects(
+    app.goal(
+      'main',
+      { text: '创建目标：校对文档' },
+      { sessionId: 'a', action: 'create', objective: '校对文档', maxGoalRounds: 20 },
+    ),
+    /maxGoalRounds/,
+  )
+  assert.deepEqual(changes, [])
+})
+
+test('普通交办预算经草稿和重启保留，自动交办0次禁止补问，模型参数不能覆盖', async () => {
+  for (const cap of [0, 1]) {
+    const { open, transport, rows } = setup({ ...settings, mode: 'unrestricted' })
+    const app = open()
+    const body = '整理报告并附验证依据'
+    const { id } = await app.propose(
+      'main',
+      { kind: 'task', workspaceId: 'w1', sessionId: 'a', body, budget: { automatic: 2 } },
+      { text: '【预算 10分钟 自动交办' + cap + '次】起草交办' + body },
+    )
+    assert(id)
+    const sent = []
+    transport.send = async (req) => {
+      const ref = { sessionId: 'a', messageId: 'm' + sent.length }
+      await req.beforeSend(ref)
+      req.onDispatch()
+      sent.push(req)
+      return ref
+    }
+    transport.inspect = async (_, mid) => ({
+      status: 'review',
+      ended: true,
+      answered: true,
+      missingEvidence: true,
+      detail: '新增报告已完成' + mid,
+    })
+    const now = Date.now()
+    await open().submit(id)
+    await open().supervise(false)
+    await open().supervise(false)
+    const task = rows.get(id)
+    assert.equal(sent.length, 1 + cap)
+    assert.equal(task.follow.count, cap)
+    assert(task.follow.deadline >= now + 600000 && task.follow.deadline <= Date.now() + 600000)
+    assert.match(task.detail, /上限/)
+  }
+})
+test('原生轮数不转换成普通交办，预算前缀不能绕过原文限制', async () => {
+  const { open, transport } = setup({ ...settings, mode: 'unrestricted' })
+  const app = open()
+  const spec = { kind: 'task', workspaceId: 'w1', sessionId: 'a', body: '整理报告并验证' }
+  transport.send = async () => assert.fail('不应投递')
+  await assert.rejects(app.propose('main', spec, { text: '【预算 2轮】交办整理报告并验证' }), /预算/)
+  const draft = await app.propose('main', spec, {
+    text: '【预算 10分钟】交办任务原文「整理报告并验证，不许部署」',
+  })
+  assert.equal(draft.executed, false)
+})
+
+test('等待输入满15分钟后标明原因，重载和已读不重复回传，继续执行后清除计时', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000000 })
+  const { open, rows, transport } = setup({ ...settings, mode: 'unrestricted', reportMode: 'board' })
+  rows.set('slow', {
+    kind: 'task',
+    id: 'slow',
+    callerId: 'main',
+    title: '等待示例',
+    sessionId: 'a',
+    workspaceId: 'w1',
+    messageId: 'one',
+    status: 'running',
+    detail: '处理中',
+    updatedAt: 0,
+    reportMode: 'board',
+  })
+  const wait = async () => ({ status: 'blocked', waiting: true, detail: '目标会话正在等待用户审批' })
+  transport.inspect = wait
+  const first = (await open().tasks())[0]
+  const read = { ...rows.get('slow'), seen: first.receipt }
+  rows.set('slow', read)
+  t.mock.timers.tick(899999)
+  assert.doesNotMatch((await open().tasks())[0].detail, /15 分钟/)
+  t.mock.timers.tick(1)
+  const late = (await open().tasks())[0]
+  assert.match(late.detail, /审批.*15 分钟/)
+  assert.equal(late.receipt, first.receipt)
+  assert.equal(late.seen, first.receipt)
+  assert.deepEqual(rows.get('slow'), read)
+  transport.inspect = async () => ({ status: 'running', detail: '继续执行' })
+  assert.equal((await open().tasks())[0].waitingSince, undefined)
+  transport.inspect = wait
+  assert.doesNotMatch((await open().tasks())[0].detail, /15 分钟/)
+})
+
+function goalRound(round, text = '暂无进展，缺少输入。') {
+  return [
+    { type: 'turn/start', data: { turn: round } },
+    {
+      type: 'user/message',
+      data: { id: 'g' + round, source: { kind: 'goal', goalId: 'g', revision: 1, round } },
+    },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } },
+    { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+  ]
+}
+function goalEvents(agent, events) {
+  agent.session.seq = events.length
+  agent.session.readEvents = async (from, to) => events.slice(from, to)
+}
+test('仅同版本连续三轮明确报告无进展才暂停，读看板不触发，后续活动和用户接管使证据失效', async () => {
+  for (const path of [
+    'idle',
+    'next',
+    'changed',
+    'working',
+    'mixed',
+    'tool',
+    'gap',
+    'short',
+    'partial',
+    'race',
+    'positive',
+    'taken',
+    'revoked',
+  ]) {
+    const { app, agent, changes, goals, run } = goalFixture()
+    await run('创建目标：校对文档', 'create', '校对文档')
+    const current = goals.get()
+    const rounds = [1, 2, 3].map((i) => goalRound(i, path === 'positive' ? '已整理报告。' : undefined))
+    current.roundsStarted = 3
+    if (path === 'changed') rounds[1][1].data.source.revision = 2
+    if (path === 'working') rounds[2] = goalRound(3, '已取得原文。')
+    if (path === 'mixed') rounds[2].splice(2, 0, { type: 'user/message', data: { source: { kind: 'user' } } })
+    if (path === 'tool') rounds[2].splice(2, 0, { type: 'tool/call', data: { name: 'read' } })
+    if (path === 'gap') rounds[1][1].data.source.round = 1
+    if (path === 'short') rounds.shift()
+    if (path === 'partial') rounds[0].shift()
+    if (path === 'next' || path === 'taken') {
+      agent.status = 'running'
+      current.roundsStarted = 4
+      const next = goalRound(4).slice(0, 2)
+      if (path === 'taken') next[1].data.source = { kind: 'user' }
+      rounds.push(next)
+    }
+    goalEvents(agent, rounds.flat())
+    if (path === 'revoked') await app.save({ settings: { ...settings, workspaces: [] }, revision: 1 })
+    if (path === 'race')
+      agent.session.readEvents = async () => {
+        agent.session.seq++
+        return rounds.flat()
+      }
+    await app.tasks()
+    assert.deepEqual(changes, ['create'])
+    await Promise.all([app.supervise(false), app.supervise(false)])
+    await app.supervise(false)
+    if (['idle', 'next'].includes(path)) {
+      assert.deepEqual(changes, ['create', 'pause'], path)
+      const [task] = await app.tasks()
+      assert.equal(task.status, 'review')
+      assert.match(task.detail, /连续 3 轮.*进展.*暂停/)
+    } else assert.deepEqual(changes, ['create'], path)
+  }
+})
+test('原生目标凭实际轮次识别等待审批，用户插入的其他轮次不归到目标', async () => {
+  const { run, goals, app, agent } = goalFixture()
+  await run('创建目标：校对文档', 'create', '校对文档')
+  agent.status = 'running'
+  agent.pending = ['approval']
+  goals.get().roundsStarted = 1
+  const events = goalRound(1).slice(0, 2)
+  goalEvents(agent, events)
+  const [task] = await app.tasks()
+  assert.equal(task.status, 'blocked')
+  assert.match(task.detail, /审批/)
+  events[1].data.source = { kind: 'user' }
+  assert.equal((await app.tasks())[0].status, 'running')
+})
+test('原生目标出现明确额度故障则停止续行，保留错误分类，不泄露错误原文', async () => {
+  const { run, goals, app, agent, changes } = goalFixture()
+  await run('创建目标：校对文档', 'create', '校对文档')
+  goals.get().roundsStarted = 1
+  const events = goalRound(1)
+  events.at(-1).data.reason = { kind: 'error', error: { code: 'QUOTA', message: '不可泄露' } }
+  goalEvents(agent, events)
+  await app.supervise(false)
+  assert.deepEqual(changes, ['create', 'pause'])
+  const [task] = await app.tasks()
+  assert.match(task.detail, /额度/)
+  assert.doesNotMatch(task.detail, /不可泄露/)
+})
+
+test('宿主遇到账户错误已解除续行时仍解释原因，不能重新激活或声称助理暂停', async () => {
+  const { run, goals, app, agent, changes } = goalFixture()
+  await run('创建目标：校对文档', 'create', '校对文档')
+  Object.assign(goals.get(), { activation: 'disarmed', roundsStarted: 1 })
+  const events = goalRound(1)
+  events.at(-1).data.reason = { kind: 'error', error: { code: 'ACCOUNT_QUOTA' } }
+  goalEvents(agent, events)
+  await app.supervise(false)
+  assert.deepEqual(changes, ['create'])
+  const [task] = await app.tasks()
+  assert.match(task.detail, /额度/)
+  assert.match(task.detail, /未激活/)
+  assert.doesNotMatch(task.detail, /助理已暂停/)
 })

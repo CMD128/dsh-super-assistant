@@ -1,11 +1,11 @@
 import type { GoalService, GoalView } from '@deepseek-ai/dsh-goal'
-import type { GoalRequest } from './goals.ts'
+import type { GoalRequest, GoalTracking } from './goals.ts'
 import { stat } from 'node:fs/promises'
 import { imageBlocks, requireVision, type ImageRef } from './images.ts'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import { observe } from './observation.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { SessionEventMap } from '@deepseek-ai/dsh-session/types'
+import type { SessionEventMap, SessionEvent } from '@deepseek-ai/dsh-session/types'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-subagent'
 
@@ -29,11 +29,96 @@ export function isTurnInput(data: {
 type Result = {
   status: 'delivered' | 'running' | 'blocked' | 'failed' | 'cancelled' | 'review' | 'partial' | 'completed'
   detail: string
+  waiting?: true
   missingEvidence?: true
   progress?: string
   answered?: true
   ended?: true
 }
+function waitingFor(pending: readonly string[]) {
+  return {
+    status: 'blocked' as const,
+    waiting: true as const,
+    detail: '目标会话正在等待用户' + (pending.includes('approval') ? '审批' : '输入'),
+  }
+}
+
+function hostErrorCode(error?: { code?: string; message?: string }) {
+  // DSH rc.4 can wrap the working directory failure as UNKNOWN.
+  if (error?.message?.includes('working-directory: directory does not exist:'))
+    return 'WORKING_DIRECTORY_UNAVAILABLE'
+  return error?.code
+}
+
+function failureReason(code?: string) {
+  switch (code) {
+    case 'QUOTA':
+    case 'ACCOUNT_QUOTA':
+      return '模型额度不足，请检查可用额度。'
+    case 'AUTH':
+      return '模型认证或权限不足，请检查账号和模型权限。'
+    case 'WORKING_DIRECTORY_UNAVAILABLE':
+      return '工作目录不可用，请核对执行环境。'
+    case 'RATE_LIMIT':
+      return '模型服务限流，请稍后核对。'
+  }
+}
+
+// The native driver can already have started the next round by the time the host
+// observes turn/end. Ignore that round only while it has produced no work.
+function stalledRounds(events: SessionEvent[], goal: GoalView) {
+  let end = events.length
+  let round = goal.roundsStarted
+  let prior = ''
+  let repeats = 0
+  for (let i = end - 1; i >= 0; i--) {
+    if (events[i].type !== 'turn/start') continue
+    const turn = events.slice(i + 1, end)
+    end = i
+    const inputs = turn.filter(
+      (e) =>
+        e.type === 'user/message' &&
+        (isTurnInput(e.data) || (e.data.source.kind === 'goal' && e.data.source.round > 0)),
+    )
+    const input = inputs[0]
+    if (inputs.length !== 1 || input.type !== 'user/message') return
+    const source = input.data.source
+    if (
+      source.kind !== 'goal' ||
+      source.goalId !== goal.id ||
+      source.revision !== goal.revision ||
+      source.round !== round
+    )
+      return
+    const ends = turn.filter((e) => e.type === 'turn/end')
+    const answers = turn.filter((e) => e.type === 'assistant/message')
+    const tools = turn.some((e) => e.type === 'tool/call' || e.type === 'tool/result')
+    if (!ends.length && round === goal.roundsStarted && !tools && !answers.length) {
+      round--
+      continue
+    }
+    if (ends.length !== 1) return
+    const reason = ends[0].data.reason
+    if (reason.kind === 'error' && !repeats) return failureReason(hostErrorCode(reason.error))
+    if (reason.kind !== 'completed' || tools || answers.length !== 1 || answers[0].data.interrupted) return
+    const text = answers[0].data.message.content
+      .filter((p) => p.type === 'text')
+      .map((p) => p.text)
+      .join('')
+      .trim()
+    if (
+      !/^(?:暂无进展|没有新进展|无新进展|无法继续|仍在等待|等待用户|缺少输入|权限不足|额度不足|no progress\b|waiting for (?:user )?input\b)/i.test(
+        text,
+      ) ||
+      (prior && prior !== text)
+    )
+      return
+    prior = text
+    if (++repeats === 3) return '连续 3 轮受阻，无新进展。'
+    round--
+  }
+}
+
 type Reference = { sessionId: string; messageId: string }
 type Request = {
   callerId: string
@@ -87,7 +172,9 @@ function reportedResult(reply: string, request: string): Result {
     !negative.test(verdict) &&
     !partial &&
     /(?:已经?完成|已交付|已验证|测试通过|验证通过|全部通过|已执行完)/.test(text) &&
-    !/[?？]|等待|请求|需要你|阻塞|报错|故障|额度|权限|重复|无法|暂停|未提供|没有依据/.test(text)
+    !/[?？]|等待|请求|需要你|阻塞|报错|故障|额度|余额不足|配额耗尽|限流|工作目录不可用|没有新进展|无新进展|权限|重复|无法|暂停|未提供|没有依据|no progress|quota exceeded|permission denied/i.test(
+      text,
+    )
   return {
     status: 'review',
     detail: '请核对结果依据。' + answer,
@@ -227,10 +314,48 @@ export class Delivery {
 
   private inserts = new WeakMap<object, Set<string>>()
   private stopping = new WeakMap<object, number>()
+  async goalStall(sessionId: string, tracked: GoalTracking, activation: GoalView['activation'] = 'armed') {
+    const agent = this.ctx.agents.get(sessionId)
+    if (!agent) return
+    const goals: GoalService = this.ctx.get('goals')
+    const goal = goals.get(agent)
+    if (
+      !goal ||
+      goal.id !== tracked.id ||
+      goal.revision !== tracked.revision ||
+      goal.phase !== 'active' ||
+      goal.activation !== activation ||
+      !goal.roundsStarted
+    )
+      return
+    const cursor = agent.session.seq
+    const events = await agent.session.readEvents(Math.max(0, cursor - 256), cursor)
+    const reason = stalledRounds(events, goal)
+    if (reason) return { cursor, reason }
+  }
+
+  async goalWait(sessionId: string, goal: GoalView) {
+    if (this.ctx.agents.get(sessionId)?.status !== 'running') return
+    const state = await this.ctx.sessionController.state({ sessionId }, new AbortController().signal)
+    if (!state.pendingInput.length) return
+    const running = await this.openTurn(sessionId, true)
+    if (!running || running.session.seq !== running.end || running.inputs.length !== 1) return
+    const source = running.inputs[0].data.source
+    if (
+      source.kind === 'goal' &&
+      source.goalId === goal.id &&
+      source.revision === goal.revision &&
+      source.round === goal.roundsStarted
+    )
+      return waitingFor(state.pendingInput)
+  }
+
   async goal(
-    request: GoalRequest | { action: 'disarm'; sessionId: string; objective?: never },
+    request:
+      | (GoalRequest & { maxGoalRounds?: number })
+      | { action: 'disarm'; sessionId: string; objective?: never },
     verify: () => void,
-    expected?: { id: string; revision: number; activation: GoalView['activation'] } | null,
+    expected?: { id: string; revision: number; activation: GoalView['activation']; cursor?: number } | null,
     expiration = false,
   ): Promise<GoalView | null> {
     const { sessionId, action, objective } = request
@@ -265,6 +390,7 @@ export class Delivery {
       if (expiration) return null
       throw Error('目标已变化，请重新查询')
     }
+    if (expected?.cursor !== undefined && expected.cursor !== session.seq) return null
     if (action === 'disarm') return goals.disarm(agent) ?? null
     const competing =
       agent.inbox.nextStep.length ||
@@ -281,10 +407,12 @@ export class Delivery {
               data.source.round > 0,
           )))
     if (competing) {
+      if (expected?.cursor !== undefined) return null
       if (expiration && action === 'pause') return goals.disarm(agent) ?? null
       throw Error('无法确认当前轮只属于此目标，未中断或修改')
     }
-    if (action === 'create') return goals.create(agent, { objective: objective! })
+    if (action === 'create')
+      return goals.create(agent, { objective: objective!, maxGoalRounds: request.maxGoalRounds })
     if (!current) throw Error('会话没有当前目标')
     const ref = { id: current.id, revision: current.revision }
     if (action === 'edit') return goals.edit(agent, ref, { objective: objective! })
@@ -715,7 +843,7 @@ export class Delivery {
     const inserted = this.inserts.get(this.ctx.agents?.get(sessionId)?.session)
     let reply = ''
     let reason: string | undefined
-    let directoryError = false
+    let errorCode: string | undefined
     // Events arrive newest first. Only the very next mutation of this queue
     // can prove that the original slot was dropped without a replacement.
     let nextTurnSplice: SessionEventMap['agent/inbox/spliced'] | undefined
@@ -742,7 +870,7 @@ export class Delivery {
           activity.length = 0
           reply = ''
           reason = undefined
-          directoryError = false
+          errorCode = undefined
           conflict = undefined
           mixed = false
           results.clear()
@@ -767,9 +895,10 @@ export class Delivery {
               return {
                 status: 'failed',
                 detail:
-                  directoryError && readProgress
+                  errorCode === 'WORKING_DIRECTORY_UNAVAILABLE' && readProgress
                     ? '工作目录不可用，启动失败。原消息已撤出队列，修复目录后可重新交办。'
-                    : '目标会话启动失败，原消息已撤出队列。',
+                    : ((readProgress && failureReason(errorCode)) || '目标会话启动失败。') +
+                      '原消息已撤出队列。',
               }
             return { status: 'cancelled', detail: '原消息已从执行队列撤销。' }
           }
@@ -779,9 +908,7 @@ export class Delivery {
             : { status: 'review', detail: '有收件记录，尚未核对到执行轮次' }
         } else if (type === 'turn/end') {
           reason = data.reason.kind
-          directoryError =
-            data.reason.error?.code === 'WORKING_DIRECTORY_UNAVAILABLE' ||
-            data.reason.error?.message?.includes('working-directory: directory does not exist:') === true
+          errorCode = hostErrorCode(data.reason.error)
         } else if (type === 'assistant/message' && !reply && !data.interrupted) {
           reply = data.message.content
             .filter((part: any) => part.type === 'text')
@@ -816,10 +943,7 @@ export class Delivery {
         } else if (type === 'user/message' && data.id === messageId) {
           if (failures > 0) conflict ??= '该轮有工具调用失败，请核对结果'
           if (reason === undefined) {
-            if (state.pendingInput.length) {
-              const action = state.pendingInput.includes('approval') ? '审批' : '输入'
-              return { status: 'blocked', detail: '目标会话正在等待用户' + action }
-            }
+            if (state.pendingInput.length) return waitingFor(state.pendingInput)
             if (state.running)
               return {
                 status: 'running',
@@ -827,7 +951,12 @@ export class Delivery {
                 ...(readProgress && !conflict && reply ? { progress: reply.slice(0, 400) } : {}),
               }
           }
-          if (reason === 'error') return { status: 'failed', detail: '目标会话执行失败，请查看该轮错误' }
+          if (reason === 'error')
+            return {
+              status: 'failed',
+              detail:
+                (readProgress && !mixed && failureReason(errorCode)) || '目标会话执行失败，请查看该轮错误',
+            }
           if (reason === 'aborted') {
             const last = readProgress && !mixed ? observe(activity.reverse()).activity : undefined
             return { status: 'cancelled', detail: last ? '该轮已取消。停止前 · ' + last : '该轮已取消' }

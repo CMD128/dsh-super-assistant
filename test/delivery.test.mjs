@@ -790,3 +790,55 @@ test('已完成的常见表达在缺少依据时可补问，保留待核对', as
     assert.equal(response.missingEvidence, true, text)
   }
 })
+
+test('仅按所属轮次的宿主错误码报告受阻类型，不转发错误原文或误把限流当欠费', async () => {
+  for (const [code, match] of [
+    ['AUTH', /权限/],
+    ['ACCOUNT_QUOTA', /额度/],
+    ['QUOTA', /额度/],
+    ['WORKING_DIRECTORY_UNAVAILABLE', /工作目录/],
+    ['RATE_LIMIT', /限流/],
+    ['other', /执行失败/],
+  ]) {
+    const terminal = end(1, 'error')
+    terminal.data.reason.error = { code, message: '私人原文，余额不足' }
+    const api = history([start(1), input('mine'), terminal])
+    const failed = await api.inspect('s1', 'mine', true)
+    assert.equal(failed.status, 'failed')
+    assert.match(failed.detail, match)
+    assert.doesNotMatch(failed.detail, /原文|余额/)
+    assert.doesNotMatch((await api.inspect('s1', 'mine', false)).detail, /权限|额度|工作目录|限流/)
+  }
+})
+test('审批与问题等待关联当前输入，模型说在等待不等于宿主待输入', async () => {
+  for (const type of ['approval', 'question']) {
+    const events = [start(4), input('mine'), answer(4, '等待用户审批')]
+    const pending = await history(events, { running: true, pendingInput: [type] }).inspect('s1', 'mine', true)
+    assert.equal(pending.waiting, true)
+    const normal = await history(events, { running: true }).inspect('s1', 'mine', true)
+    assert.equal(normal.waiting, undefined)
+  }
+})
+
+test('回报明确受阻时不再自动索取证据，保留原话供核对', async () => {
+  for (const reason of [
+    '余额不足',
+    '认证失败',
+    '工作目录不可用',
+    '没有新进展',
+    '配额耗尽',
+    '服务限流',
+    'no progress',
+    'quota exceeded',
+  ]) {
+    const detail = '代码已完成，' + reason
+    const r = await history([start(1), input('mine'), answer(1, detail), end(1, 'completed')]).inspect(
+      's1',
+      'mine',
+      true,
+    )
+    assert.equal(r.status, 'review')
+    assert(r.detail.includes(detail))
+    assert.equal(r.missingEvidence, undefined, reason)
+  }
+})

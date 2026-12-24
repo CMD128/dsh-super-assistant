@@ -15,6 +15,7 @@ export const goalTracking = z.object({
   revision: z.number().int().positive(),
   deadline: z.number().optional(),
   budgetPaused: z.boolean().optional(),
+  pauseReason: z.string().optional(),
 })
 export type GoalTracking = z.infer<typeof goalTracking>
 
@@ -72,10 +73,21 @@ export function goalProgress(tracked: GoalTracking, goal: GoalView | null) {
     return stopped('原生目标已变更，停止旧版本的跟踪。')
   if (goal.phase === 'paused')
     return stopped(
-      (tracked.budgetPaused ? '已到时限，助理暂停了目标。' : '原生目标已暂停，需明确恢复。') + rounds,
+      (tracked.pauseReason
+        ? tracked.pauseReason + '助理已暂停目标。'
+        : tracked.budgetPaused
+          ? '已到时限，助理暂停了目标。'
+          : '原生目标已暂停，需明确恢复。') + rounds,
     )
   if (goal.phase === 'blocked')
-    return stopped('原生目标受阻。' + (goal.blockedReason?.message ?? '请检查目标会话。') + ' ' + rounds)
+    return stopped(
+      '原生目标受阻。' +
+        (goal.blockedReason?.code === 'round-limit'
+          ? '已到原生轮数上限。'
+          : (goal.blockedReason?.message ?? '请检查目标会话。')) +
+        ' ' +
+        rounds,
+    )
   if (goal.phase === 'complete')
     return { status: 'completed', detail: '执行方已将原生目标标为完成，尚未独立验收。' + rounds }
   if (tracked.budgetPaused && goal.activation !== 'armed')
