@@ -4,7 +4,7 @@
 
 在 [DeepSeek Harness Web](https://github.com/deepseek-ai/deepseek-harness) 里用一个主会话协调多个工作区。直接问助理「昨天交办的事，哪些完成了，哪些还在等我？」它可以查找原始要求、跟进执行进度，并把结果带回原会话。
 
-**[0.8.0-alpha.6.1 预览版](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.6.1)** · [安装](#安装) · [使用指南](USAGE.md) · [English](#english) · [MIT](LICENSE)
+**[0.8.0-alpha.8 预览版](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.8)** · [安装](#安装) · [使用指南](USAGE.md) · [English](#english) · [MIT](LICENSE)
 
 ![桌面端跨工作区任务看板](assets/tasks.png)
 
@@ -19,17 +19,9 @@
 
 ## 这次更新
 
-开发版 alpha.8 支持在原会话里改期、搁置、恢复或报完成。比如说「把海蓝样稿改到下周一下午三点半」，再到首页展开「查看依据」核对原话和更正。[巡查提醒](USAGE.md#主动巡查)只在能定位到唯一计划时更新。
+在原会话说「把海蓝样稿改到下周一下午三点半」，首页的[巡查提醒](USAGE.md#主动巡查)会保留原话和最新改期。也可以说「先搁置」「恢复海蓝样稿计划」或「已经做完了」。只有唯一匹配的计划会更新。普通会话模型也能收到原话，只想改提醒时请先说明「只更新巡查，不操作定时任务，只回复收到。」
 
-alpha.7 支持「先列出拟归档的会话，看看哪些能归档」这类口语预览。巡查会带上本地日期和星期，明确点名取消计划时会撤下唯一匹配的提醒。
-
-alpha.6.3 区分 DSH 引用和本轮要求。引用旧答复问「现在呢？」只解释归档能力。可以先[预览会话清单](USAGE.md#归档和恢复普通会话)，下一条消息再确认执行。
-
-alpha.6.2 改进了主动巡查。现在能识别「明早八点半」和「下周一下午三点半」，也能在提醒下展开用户原话核对时间。[使用说明](USAGE.md#主动巡查) · 下方公开安装链接仍指向 alpha.6.1。
-
-- **停用后再启用。** 修复同一宿主进程中重新启用助理时存储仍被占用的问题。从旧版升级前请先检查排队消息，再停服安装。[升级注意事项](USAGE.md)
-- **归档和恢复会话。** 可批量处理普通会话，有未消费指令的会话会跳过。只有你明确要求清理时，才按消息编号移除指定内容。[示例与限制](USAGE.md#归档和恢复普通会话)
-- **主动巡查。** 可在有阅读权限的工作区发现临期、受阻、停滞和搁置的计划。支持排除工作区、免打扰、延后和静音。默认关闭。[启用方法](USAGE.md#主动巡查)
+整理会话时，先说「预览归档会话」，核对清单后紧接着回复「执行吧」。引用旧答复问「现在呢？」只查询能力。预览中断、分成多批或权限发生变化时，需要重新预览。[归档示例](USAGE.md#归档和恢复普通会话) · [更新记录](https://github.com/CMD128/dsh-super-assistant/blob/main/CHANGELOG.md)
 
 ## 功能一览
 
@@ -68,14 +60,16 @@ alpha.6.2 改进了主动巡查。现在能识别「明早八点半」和「下�
 
 ## 安装
 
+在社区插件市场的「工作流与自动化」分类搜索 [dsh-super-assistant](https://awesome-dsh-plugin.com/p/CMD128/dsh-super-assistant/)。市场和镜像可能稍后更新，安装前请核对版本。需要指定版本时，按下面的步骤安装。
+
 已在 Linux、Node.js 24.24.0 和 DSH Web 0.3.0-rc.4 验证。需要已安装的 DSH 和 pnpm。安装在运行 DSH Web 的机器和用户环境中。插件沿用宿主的模型和额度。
 
-1. 从当前公开的 [GitHub Release](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.6.1) 下载 `dsh-gw-assistant-0.8.0-alpha.6.1.tgz` 和 `SHA256SUMS`，进入下载目录。
+1. 从当前公开的 [GitHub Release](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.8) 下载 `dsh-gw-assistant-0.8.0-alpha.8.tgz` 和 `SHA256SUMS`，进入下载目录。
 2. 核对校验值。升级前请等在途任务结束，处理好草稿和需要保留的排队消息，先停止 DSH Web。宿主 0.3.0-rc.4 正常退出时可能清空已加载会话的待执行消息。
 
 ```bash
 sha256sum -c SHA256SUMS &&
-  dsh plugin --profile web add --offline ./dsh-gw-assistant-0.8.0-alpha.6.1.tgz
+  dsh plugin --profile web add --offline ./dsh-gw-assistant-0.8.0-alpha.8.tgz
 ```
 
 3. 启动 DSH Web 并刷新页面。升级用户可以继续使用原主会话，建议检查任务回执和执行方式。首次安装请新建「私人助理」预设会话，在「私人助理 → 设置」里绑定主会话、选择专用记忆目录和工作区权限，保存。
@@ -105,7 +99,7 @@ This preview supports explicit session archiving, unarchiving, and removal of se
 
 In unrestricted mode, a single request can assign tasks across workspaces. You can follow up on a finished task while its result awaits review, or pause a specific task by its receipt number. Concurrent work in the same workspace is opt-in. Automatic reports use additional model quota. Select card or board-only feedback in settings to opt out.
 
-Download the [preview package](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.6.1) and its checksum. For upgrades, review pending messages and stop DSH Web first. Run the installation commands above, start DSH Web, and choose the 私人助理 preset. Start with a dedicated notes directory and a read-only test workspace. Authorized content may reach your model provider. Unrestricted mode can send instructions for immediate execution.
+Download the [preview package](https://github.com/CMD128/dsh-super-assistant/releases/tag/v0.8.0-alpha.8) and its checksum. For upgrades, review pending messages and stop DSH Web first. Run the installation commands above, start DSH Web, and choose the 私人助理 preset. Start with a dedicated notes directory and a read-only test workspace. Authorized content may reach your model provider. Unrestricted mode can send instructions for immediate execution.
 
 ## License
 

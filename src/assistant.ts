@@ -964,7 +964,7 @@ export class Assistant {
 
   async command(callerId: string, turn: OwnerTurn, previous?: OwnerTurn, signal?: AbortSignal) {
     if (previous?.sessions) turn.previousSessions = previous.sessions
-    if (previous?.sessionPlan && !previous.consumed && confirmsSessionPlan(turn.text))
+    if (previous?.sessionPlan?.sessionIds.length && !previous.consumed && confirmsSessionPlan(turn.text))
       turn.confirmedSessions = previous.sessionPlan
     const text = turn.text.trim()
     const stop =
@@ -2819,6 +2819,14 @@ export class Assistant {
       }
       if (plan) turn.consumed = true
     }
+    if (preview) {
+      if (turn.sessionPlan) {
+        turn.consumed = true
+        throw Error('本轮有多份预览，清单已失效。停止调用工具，告知用户需另发预览要求，将所选会话合并为一次预览。')
+      }
+      // Reserve the preview before I/O. Even an empty batch counts toward the one-preview rule.
+      turn.sessionPlan = { action: preview, workspaceId, revision, sessionIds: [] }
+    }
     const check = () => {
       if (this.saving || revision !== this.config().revision) throw Error('权限已变化，请重新查询')
     }
@@ -2942,13 +2950,7 @@ export class Assistant {
       }
     }
     check()
-    if (preview) {
-      if (turn.sessionPlan) {
-        turn.consumed = true
-        throw Error('本轮有多份预览，清单已失效。停止调用工具，告知用户需另发预览要求，将所选会话合并为一次预览。')
-      }
-      if (ready.length) turn.sessionPlan = { action: preview, workspaceId, revision, sessionIds: ready }
-    }
+    if (preview && !turn.consumed) turn.sessionPlan!.sessionIds = ready
     if (action === 'remove' && remaining.size) results.push({ executed: false, unmatched: [...remaining] })
     return results
   }

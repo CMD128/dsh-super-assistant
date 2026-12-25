@@ -46,6 +46,7 @@ export function clockParts(period: string | undefined, h: string, minutes?: stri
   let hour = number(h)
   const minute = minutes === '半' ? 30 : number(minutes ?? '0')
   if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || (period && hour > 12)) return
+  if (period === '晚上' && hour === 12) return
   if (hour < 12 && ['下午', '晚上', '中午'].includes(period ?? '')) hour += 12
   if (hour === 12 && period === '凌晨') hour = 0
   return { hour, minute }

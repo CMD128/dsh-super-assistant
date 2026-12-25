@@ -126,7 +126,7 @@ function deadline(text: string, at: number, strict = false) {
   // Keep the weekday digit out of the hour in e.g. 周一八点.
   const rest = input.replace(dates[0][0], ' ')
   const clocks = [...rest.matchAll(
-    /(早上|上午|中午|下午|晚上|凌晨)?\s*(\d+|[一二两三四五六七八九十]+)(?:[:：](\d+)|点(半|\d+分?|[一二三四五六七八九十]+分)?)/g,
+    /(早上|上午|中午|下午|晚上|凌晨)?\s*(\d+|[一二两三四五六七八九十]+)(?:[:：](\d+)|点(半|\d+分?|[一二三四五六七八九十]+分?)?)/g,
   )]
   if (clocks.length > 1) return
   const clock = clocks[0]
@@ -178,8 +178,11 @@ function revisedTime(input: string, at: number, item: Item) {
   return deadline('今天' + text, item.at, true)
 }
 
-function planUpdate(raw: string) {
-  const text = raw.trim().replace(/^请/, '').replace(/[。！!]+$/, '')
+function planUpdate(raw: string, at: number) {
+  const text = raw.trim()
+    .replace(/^只更新巡查[，,]\s*不操作定时任务[，,]\s*只回复收到[。！!]\s*/, '')
+    .replace(/^请/, '')
+    .replace(/[。！!]+$/, '')
   const body = text.replace(/^刚才说错了[，,。]?\s*(?:应该是|是)?/, '')
   const cancel = /^取消(?:刚才的)?([^，,。！？!?\n]+?)计划(?:[，,。！!]|$)/.exec(body)
   if (cancel) return { action: 'cancel', target: cancel[1] }
@@ -190,12 +193,13 @@ function planUpdate(raw: string) {
   const resume = /^(?:恢复跟进|继续跟进|恢复提醒|恢复)(.*)$/.exec(body)
   if (resume) return { action: 'resume', target: resume[1] }
   const change = /^(?:把)?([^，,。！？!?\n]*?)(?:改到|改成|推迟到|提前到)(.+)$/.exec(body)
-  if (change) return { action: 'change', target: change[1], when: change[2] }
+  // A dated instruction such as “明早八点前把表格改成横版并提交” is a new task.
+  if (change && !deadline(change[1], at)) return { action: 'change', target: change[1], when: change[2] }
   if (text !== body) return { action: 'change', target: '', when: body }
 }
 
 function applyPlanUpdate(items: Item[], msg: Instruction) {
-  const update = planUpdate(msg.text)
+  const update = planUpdate(msg.text, msg.time)
   if (!update) return false
   const { action, target, when } = update
   const name = target.trim().replace(/(.+)计划$/, '$1').trim()

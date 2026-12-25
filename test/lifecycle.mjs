@@ -109,8 +109,14 @@ export async function lifecycle({ workspace, create, rpc, ask, model, snapshot, 
     release = resolve
   })
   try {
-    await ask(residual, '整理日报布局，模拟中断')
-    await until(async () => (await state(residual)).running, '等待目标运行')
+    // DSH can report running before it takes the first message off the queue.
+    const start = requests.length
+    const marker = '整理日报布局，模拟中断'
+    await ask(residual, marker)
+    await until(
+      () => requests.slice(start).some((r) => JSON.stringify(r.messages).includes(marker)),
+      '等待模型收到首条指令',
+    )
     await ask(residual, '过期测试指令')
     await ask(residual, '保留测试指令')
     await until(async () => (await state(residual)).queue?.length === 2, '两条排队指令')
@@ -120,7 +126,9 @@ export async function lifecycle({ workspace, create, rpc, ask, model, snapshot, 
     release()
     model.hold = undefined
   }
-  const [old, keep] = (await state(residual)).queue
+  const queued = (await state(residual)).queue
+  assert.equal(queued.length, 2)
+  const [old, keep] = queued
   const checkQueue = async (marker, action, itemIds) => {
     const tool = 'assistant_sessions'
     model.commands.unshift({

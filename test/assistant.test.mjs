@@ -4382,6 +4382,10 @@ test('巡查使用发言当日的周次和年份，跳过互相冲突或无效�
     ['周一八点前交付', new Date(2026, 11, 28, 8)],
     ['周四 11:00 前提交', new Date(2026, 11, 24, 11)],
     ['今晚九点和十点开会'],
+    ['明早八点十五前提交作业', new Date(2026, 11, 25, 8, 15)],
+    ['明早八点六十前提交作业'],
+    ['明天晚上十二点前提交报告'],
+    ['明早八点前把表格改成横版并提交', new Date(2026, 11, 25, 8)],
     ['周五下午两点交付', new Date(2026, 11, 25, 14)],
     ['下周一 09:30 开会', new Date(2026, 11, 28, 9, 30)],
     ['下星期天前提交', new Date(2027, 0, 3, 23, 59)],
@@ -4488,6 +4492,11 @@ test('引用上文问现在呢只查能力，不能按引用文字归档、恢�
   const { call, changes } = sessionHost()
   for (const text of [
     quotedArchive,
+    '我没有要求归档会话',
+    '我没有要求清空队列',
+    '我没叫你清理排队消息',
+    '有多少会话可归档',
+    '先给我列出要归档的会话',
     '> 归档会话\n\n现在呢',
     '> 归档会话\r\n> 清空队列\r\n\r\n执行吧',
     '  > 清理排队指令\n\n收到',
@@ -4609,17 +4618,21 @@ test('会话预览恢复后复核忙碌、排队状态，逐项跳过且保留�
   assert.equal(queue[0].id, 'late')
 })
 
-test('会话预览有多批时，即使后一批全部跳过也不能追认第一批', async () => {
-  const { app, call, changes } = sessionHost()
-  const first = { text: '预览归档会话' }
-  await call(first, 'list')
-  await call(first, 'preview', 'a')
-  await assert.rejects(call(first, 'preview', 'c'), /多份预览.*停止.*一次/)
-  const next = { text: '按刚才说的办' }
-  await app.command('main', next, first)
-  await call(next, 'list')
-  await assert.rejects(call(next, 'archive', 'a'), /明确指令/)
-  assert.deepEqual(changes, [])
+test('会话预览分批时无论先后顺序或并发，短确认都不能执行', async () => {
+  for (const [a, b, parallel] of [['a', 'c'], ['c', 'a'], ['c', 'a', true]]) {
+    const { app, call, changes } = sessionHost()
+    const first = { text: '预览归档会话' }
+    await call(first, 'list')
+    const preview = call(first, 'preview', a)
+    if (!parallel) await preview
+    await assert.rejects(call(first, 'preview', b), /多份预览.*停止.*一次/)
+    await preview
+    const next = { text: '按刚才说的办' }
+    await app.command('main', next, first)
+    await call(next, 'list')
+    await assert.rejects(call(next, 'archive', 'a'), /明确指令/)
+    assert.deepEqual(changes, [])
+  }
 })
 
 test('口语预览重复同一动作，追认只归档预览中可用的会话', async () => {
@@ -4882,4 +4895,27 @@ test('巡查在模型不可用时照常更正，搁置和完成不再把旧计�
     assert.deepEqual(app.reminders(today), [])
   }
   assert.equal(attempts, 1)
+})
+
+test('仅更新巡查的提示可与搁置、恢复、改期和完成连用，保留更正原话', async () => {
+  const { app, status } = patrolHost()
+  status.instructions = [{ seq: 1, text: '明早八点前提交海蓝样稿', time: today }]
+  await app.patrol(new Date(today))
+  const prefix = '只更新巡查，不操作定时任务，只回复收到。'
+  for (const [seq, action, count] of [
+    [2, '海蓝样稿先搁置', 0],
+    [3, '恢复海蓝样稿计划', 1],
+    [4, '海蓝样稿改到明早七点半', 1],
+    [5, '海蓝样稿已经完成', 0],
+  ]) {
+    const text = prefix + action
+    status.instructions = [{ seq, text, time: today }]
+    await app.patrol(new Date(today), true)
+    const items = app.reminders(today)
+    assert.equal(items.length, count, action)
+    if (seq === 4) {
+      assert.equal(items[0].at, new Date(2026, 11, 25, 7, 30).getTime())
+      assert.equal(items[0].revision.source, text)
+    }
+  }
 })

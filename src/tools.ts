@@ -382,6 +382,7 @@ export function apply(ctx: any) {
         const last = events.findLast((e: any) => e.type === 'assistant/message' || e.type === 'tool/result')
         if (
           previous.consumed ||
+          !previous.sessionPlan.sessionIds.length ||
           end?.turn !== turnNumber - 1 ||
           end.reason.kind !== 'completed' ||
           last?.type !== 'assistant/message' ||
