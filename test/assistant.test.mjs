@@ -4897,18 +4897,18 @@ test('巡查在模型不可用时照常更正，搁置和完成不再把旧计�
   assert.equal(attempts, 1)
 })
 
-test('仅更新巡查的提示可与搁置、恢复、改期和完成连用，保留更正原话', async () => {
+test('个人备注可与搁置、恢复、改期和完成连用，保留更正原话', async () => {
   const { app, status } = patrolHost()
   status.instructions = [{ seq: 1, text: '明早八点前提交海蓝样稿', time: today }]
   await app.patrol(new Date(today))
-  const prefix = '只更新巡查，不操作定时任务，只回复收到。'
+  const suffix = '。这是个人备注，不要执行任何操作，禁止调用工具，只回复收到。'
   for (const [seq, action, count] of [
     [2, '海蓝样稿先搁置', 0],
     [3, '恢复海蓝样稿计划', 1],
     [4, '海蓝样稿改到明早七点半', 1],
     [5, '海蓝样稿已经完成', 0],
   ]) {
-    const text = prefix + action
+    const text = action + suffix
     status.instructions = [{ seq, text, time: today }]
     await app.patrol(new Date(today), true)
     const items = app.reminders(today)

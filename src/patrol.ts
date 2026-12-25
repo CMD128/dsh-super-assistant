@@ -180,7 +180,7 @@ function revisedTime(input: string, at: number, item: Item) {
 
 function planUpdate(raw: string, at: number) {
   const text = raw.trim()
-    .replace(/^只更新巡查[，,]\s*不操作定时任务[，,]\s*只回复收到[。！!]\s*/, '')
+    .replace(/[。！!]\s*(?:这是个人备注[，,]\s*不要执行任何操作[，,]\s*禁止调用工具[，,]\s*)?只回复收到[。！!]*$/, '')
     .replace(/^请/, '')
     .replace(/[。！!]+$/, '')
   const body = text.replace(/^刚才说错了[，,。]?\s*(?:应该是|是)?/, '')
